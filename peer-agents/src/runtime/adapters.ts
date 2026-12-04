@@ -7,13 +7,14 @@ import { parseCodexCatalog, validateChoice, type Effort } from '../model-policy.
 import { runCapture } from '../process.js';
 import { antigravityCommand, discoverAntigravityModels, parseAntigravityResult } from '../antigravity.js';
 import { childEnvironment, redact, assertNonSecret } from '../security.js';
-import type { AgentAdapter, AgentResult, Authentication, Availability, Choice, Invocation, Observation } from './contracts.js';
+import type { AgentAdapter, AgentResult, Authentication, Availability, Choice, Invocation, Observation, Role } from './contracts.js';
 import { bindResourceChoices, inspectResourceChoices, resourceNextAction, resourceBindingSchema,
   type ResourceSource, type ResourceContext, type ResourceDiagnostic } from './resource-routing.js';
 import { digest } from './identity.js';
 import type { EnvironmentManager } from './environment.js';
 import { recordInvocationFailure } from './resource-feedback.js';
 import type { ResourceInvocation } from './resource-invocations.js';
+import { reviewOutcomeSchema } from './review-policy.js';
 
 export const adapterConfigSchema = z.object({
   id: z.enum(['codex', 'antigravity']), executable: z.string().min(1).optional(),
@@ -36,15 +37,49 @@ export type ResourceDoctorReport = {
   diagnostics: ResourceDiagnostic[];
 };
 
+const permissionFailure = /permission.*denied|policy.*block|auto-denied|soft-denied|denied actions|blocked by a required permission|required the ["']?command["']? permission|exebox:|sandbox configuration/i;
+
 export function normalizeFailure(message: string, timedOut: boolean): Availability {
   if (timedOut) return 'TIMEOUT';
+  if (permissionFailure.test(message)) return 'POLICY_BLOCKED';
   if (/quota.*(?:exhaust|exceed)|usage limit/i.test(message)) return 'QUOTA_EXHAUSTED';
-  if (/rate.?limit|too many requests|429/i.test(message)) return 'RATE_LIMITED';
-  if (/authenticat|please (?:log.?in|sign.?in)|not logged in/i.test(message)) return 'AUTH_REQUIRED';
+  if (/rate.?limit|too many requests|(?:^|\bhttp(?:\/\d(?:\.\d)?)?\s+|\bstatus(?: code)?\s*[:=]?\s*)429\b/im.test(message)) return 'RATE_LIMITED';
+  if (/unauthenticated|not authenticated|authentication (?:is )?(?:required|failed|expired)|(?:require[sd]?|failed) (?:to )?authenticat|please (?:log.?in|sign.?in)|not logged in/i.test(message)) return 'AUTH_REQUIRED';
   if (/model.*(?:unavailable|not found|unsupported)/i.test(message)) return 'MODEL_UNAVAILABLE';
-  if (/permission.*denied|policy.*block|auto-denied|denied actions|blocked by a required permission|exebox:|sandbox configuration/i.test(message)) return 'POLICY_BLOCKED';
-  if (/service unavailable|503|connection refused/i.test(message)) return 'SERVICE_UNAVAILABLE';
+  if (/service unavailable|connection refused|(?:^|\bhttp(?:\/\d(?:\.\d)?)?\s+|\bstatus(?: code)?\s*[:=]?\s*)503\b/im.test(message)) return 'SERVICE_UNAVAILABLE';
   return 'EXECUTION_ERROR';
+}
+
+// stdout is a JSON event stream. Only a provider error before any tool or agent
+// output can establish an outage. Partial work and ambiguous exits require reconciliation.
+function classifyFailedStream(provider: Provider, events: unknown[], stderr: string): Availability {
+  if (!events.length) return normalizeFailure(stderr, false);
+  if (provider === 'antigravity') {
+    const terminal = z.object({ event: z.literal('result'), result: z.object({
+      status: z.enum(['ERROR', 'FAILED', 'FAILURE']), error: z.union([z.string(), z.object({ message: z.string() })]),
+      denied_actions: z.array(z.unknown()).optional(), response: z.string().nullable().optional(),
+    }) }).safeParse(events.at(-1));
+    const preceding = events.slice(0, -1);
+    if (!terminal.success || preceding.length > 1 ||
+      preceding.some(event => !z.object({ event: z.literal('init') }).safeParse(event).success)) return 'EXECUTION_ERROR';
+    const { error, denied_actions, response } = terminal.data.result;
+    if (denied_actions?.length) return 'POLICY_BLOCKED';
+    if (response?.trim()) return 'EXECUTION_ERROR';
+    return normalizeFailure(stderr + '\n' + (typeof error === 'string' ? error : error.message), false);
+  }
+  const diagnostics = [stderr];
+  for (const item of events) {
+    const parsed = z.object({ type: z.enum(['thread.started', 'turn.started', 'error', 'turn.failed']),
+      message: z.string().optional(), error: z.object({ message: z.string() }).optional() }).safeParse(item);
+    if (!parsed.success) return 'EXECUTION_ERROR';
+    const event = parsed.data;
+    if (event.type === 'error' || event.type === 'turn.failed') {
+      const message = event.type === 'error' ? event.message : event.error?.message;
+      if (!message) return 'EXECUTION_ERROR';
+      diagnostics.push(message);
+    }
+  }
+  return normalizeFailure(diagnostics.join('\n'), false);
 }
 export function providerCommand(provider: Provider, input: Pick<Invocation, 'cwd' | 'role' | 'choice' | 'prompt'>,
   sandboxMode: 'required' | 'permissions-only' = 'required') {
@@ -79,9 +114,12 @@ async function executable(config: Config): Promise<string> {
   }
   return await find(root, 0) ?? 'codex.exe';
 }
-const reviewSchema = z.object({ outcome: z.enum(['APPROVE', 'REQUEST_CHANGES', 'BLOCKED']), findings: z.array(z.string()) }).strict();
+const reviewerInstructions = '\nReturn ONLY JSON: {"outcome":"APPROVE|REQUEST_CHANGES|BLOCKED","findings":["material findings with source evidence"]}.';
 export class ProviderAdapter implements AgentAdapter {
   readonly id: Provider;
+  promptOverhead(role: Role): number {
+    return role === 'reviewer' ? Buffer.byteLength(reviewerInstructions, 'utf8') : 0;
+  }
   private config: z.output<typeof adapterConfigSchema>;
   private resourceFeedbackFailed = false;
   constructor(config: Config, private verification?: Observation, private capture: typeof runCapture = runCapture,
@@ -192,6 +230,7 @@ export class ProviderAdapter implements AgentAdapter {
     const { choices } = await this.discover();
     const selected = choices.find(c => c.agent === this.id && c.agent === input.choice.agent &&
       c.model === input.choice.model && c.efforts.includes(input.choice.effort)
+      && c.provider === input.choice.provider && c.contextWindow >= input.choice.contextWindow
       && (!this.config.resources || c.roles.includes(input.role) && c.resource?.scope.effort === input.choice.effort)
       && digest(c.resource ?? null) === digest(input.choice.resource ?? null)
       && ['AUTHENTICATED', 'NOT_REQUIRED'].includes(c.authentication)
@@ -234,9 +273,7 @@ export class ProviderAdapter implements AgentAdapter {
     }
   }
   private async invoke(input: Invocation): Promise<AgentResult> {
-    const prompt = input.role === 'reviewer'
-      ? input.prompt + '\nReturn ONLY JSON: {"outcome":"APPROVE|REQUEST_CHANGES|BLOCKED","findings":["material findings with source evidence"]}.'
-      : input.prompt;
+    const prompt = input.role === 'reviewer' ? input.prompt + reviewerInstructions : input.prompt;
     const request = providerCommand(this.id, { ...input, prompt }, this.config.sandboxMode);
     try {
       const result = await this.capture(await executable(this.config), request.args, {
@@ -244,14 +281,24 @@ export class ProviderAdapter implements AgentAdapter {
         maxOutputBytes: this.id === 'antigravity' ? 8 * 1024 * 1024 : undefined,
         env: { ...childEnvironment(process.env, this.id), PEER_AGENTS_DEPTH: '1', PEER_AGENTS_ALLOWED_ROOTS: input.cwd },
       });
-      if (result.code !== 0 || result.timedOut || result.cancelled || result.stdoutTruncated || result.stderrTruncated) {
-        return { availability: normalizeFailure(result.stderr + result.stdout, result.timedOut || result.cancelled), response: 'Provider invocation failed; raw diagnostics withheld' };
+      if (result.timedOut || result.cancelled) return { availability: 'TIMEOUT', response: 'Provider invocation interrupted' };
+      if (result.stdoutTruncated || result.stderrTruncated || result.code === null) {
+        return { availability: 'EXECUTION_ERROR', response: 'Incomplete provider result' };
       }
+      if (permissionFailure.test(result.stderr)) return { availability: 'POLICY_BLOCKED', response: 'Provider permission denied' };
       const events = result.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+      if (result.code !== 0 || (this.id === 'antigravity' && events.at(-1)?.event === 'result' && events.at(-1)?.result?.status !== 'SUCCESS')) {
+        return { availability: classifyFailedStream(this.id, events, result.stderr), response: 'Provider invocation failed; raw diagnostics withheld' };
+      }
       let response: string;
       let session: string | undefined;
       if (this.id === 'antigravity') {
-        const parsed = parseAntigravityResult(result);
+        let parsed: ReturnType<typeof parseAntigravityResult>;
+        try { parsed = parseAntigravityResult(result); }
+        catch (error) {
+          if (error instanceof Error && permissionFailure.test(error.message)) return { availability: 'POLICY_BLOCKED', response: 'Provider permission denied' };
+          throw error;
+        }
         if (parsed.toolFailures.length) return { availability: 'EXECUTION_ERROR', response: 'Provider reported tool failures; review is not verified' };
         response = parsed.response; session = parsed.conversationId;
       } else {
@@ -261,8 +308,8 @@ export class ProviderAdapter implements AgentAdapter {
         response = events.findLast(event => event.type === 'item.completed' && event.item?.type === 'agent_message')?.item.text ?? '';
       }
       if (!response.trim()) return { availability: 'EXECUTION_ERROR', response: 'Empty provider response' };
-      const review = input.role === 'reviewer' ? reviewSchema.parse(JSON.parse(response)) : undefined;
+      const review = input.role === 'reviewer' ? reviewOutcomeSchema.parse(JSON.parse(response)) : undefined;
       return { availability: 'AVAILABLE', response: redact(response), ...(session ? { session } : {}), ...(review ? { review } : {}) };
-    } catch (error) { return { availability: normalizeFailure(error instanceof Error ? error.message : '', false), response: 'Provider execution or result validation failed; no raw diagnostic persisted' }; }
+    } catch { return { availability: 'EXECUTION_ERROR', response: 'Provider execution or result validation failed; no raw diagnostic persisted' }; }
   }
 }

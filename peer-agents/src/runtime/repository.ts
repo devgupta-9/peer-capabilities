@@ -26,7 +26,7 @@ export async function stateDirectory(root: string): Promise<string> {
   return path.join((await repositoryIdentity(root)).common.canonicalPath, 'peer-capabilities');
 }
 export type RepositorySnapshot = {
-  root: string; fingerprint: string;
+  root: string; fingerprint: string; sourceFingerprint: string;
   files: ReadonlyMap<string, { fingerprint: string; regular: boolean }>;
 };
 
@@ -66,6 +66,9 @@ export async function repositorySnapshot(root: string): Promise<RepositorySnapsh
     staged.set(relative, versions);
   }
   return { root, fingerprint: digest({ head, index, entries }),
+    // Staging normalizes the index and removes deletion tombstones; source bytes,
+    // file modes/types and HEAD must still match the observed test snapshot.
+    sourceFingerprint: digest({ head, entries: entries.filter(entry => entry[1] !== 'DELETED') }),
     files: new Map(entries.map(entry => [entry[0], {
       fingerprint: digest({ entry, index: staged.get(entry[0]) ?? [] }), regular: regularFiles.has(entry[0]),
     }])) };

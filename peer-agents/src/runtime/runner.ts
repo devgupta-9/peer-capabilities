@@ -1,22 +1,27 @@
 import { randomUUID } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { runCapture } from '../process.js';
 import { redact, assertNonSecret } from '../security.js';
 import type { AgentAdapter, AgentResult, Choice, Mode, TaskState } from './contracts.js';
 import { contextPackage, type ContextEvidence } from './context.js';
-import { digest } from './identity.js';
+import { allocateContext, contextPolicySchema, InsufficientContext, type ContextPolicy } from './context-allocation.js';
+import { contentHash, digest } from './identity.js';
 import { exportPatch, fingerprint, repositorySnapshot, captureFileDependencies, integratePatch, prepareWorktree, repositoryRoot, repositoryIdentity } from './repository.js';
 import { decisionRequestSchema } from './decisions.js';
-import { selectAgent } from './scheduler.js';
-import { TaskStore } from './store.js';
+import { rankAgents } from './scheduler.js';
+import { TaskStore, type Event } from './store.js';
 import { ApprovalVerifier } from './approval.js';
 import { selectTaskTools } from '../tool-selection.js';
+import { reviewPolicySchema, reviewOutcomeSchema, retryableReviewFailure, quotaReviewFailure, type ReviewPolicy } from './review-policy.js';
 
 export type RuntimePolicy = {
   policyVersion: string; manifestDigest: string; mode: Mode; competence: number;
   complexity: 'low' | 'medium' | 'high'; testCommand: string[];
   exact?: { agent: string; model: string; effort: string };
   optionalIntegrations?: Record<string, boolean>;
+  review?: ReviewPolicy;
+  context?: ContextPolicy;
 };
 function failureReason(result: AgentResult): string {
   return result.availability + (result.resourceFeedback ? '; scoped feedback: ' + result.resourceFeedback : '');
@@ -26,6 +31,8 @@ export class Runtime {
     private approvalAuthority?: ApprovalVerifier) {
     if (new Set(adapters.map(a => a.id)).size !== adapters.length) throw new Error('Duplicate adapter identity');
     if (!policy.testCommand.length) throw new Error('Observed verification command is required');
+    if (policy.review) reviewPolicySchema.parse(policy.review);
+    if (policy.context !== undefined) contextPolicySchema.parse(policy.context);
   }
   private async environment() {
     const results = await Promise.all(this.adapters.map(async adapter => {
@@ -71,46 +78,134 @@ export class Runtime {
     }
     return next;
   }
-  private package(state: TaskState, choice: Choice, role: string, sourceFingerprint: string,
-    additionalEvidence: ContextEvidence[] = []) {
+  private prepareContext(state: TaskState, role: 'lead' | 'reviewer', sourceFingerprint: string,
+    additionalEvidence: ContextEvidence[]) {
+    const events = this.store.events(state.id);
+    const budget = this.policy.context?.taskInputBudget;
+    if (budget !== undefined && events.some(e => e.type === 'CONTEXT_PACKAGED' && !('estimatedInput' in (e.payload as object)))) {
+      throw new Error('Prior package size is unknown; cannot establish remaining task budget');
+    }
+    const remaining = budget === undefined ? undefined : Math.max(0, budget - (state.estimatedContextInput ?? 0));
+    const selection = this.store.contextEvidence(state.id, sourceFingerprint, state.objective);
+    const evidence: ContextEvidence[] = selection.evidence;
+    for (const item of additionalEvidence) {
+      const existing = evidence.find(e => e.id === item.id);
+      if (existing) existing.mandatory ||= item.mandatory;
+      else evidence.push(item);
+    }
+    const input = {
+      decisions: state.decisions, role, question: state.objective,
+      constraints: ['Do not publish, commit, access credentials or delegate to other agents.', 'Work only in the assigned repository.', 'Reviewers must not change files.',
+        'Tool selection is optional advice, not permission or proof of use. Discover tools in this session, preserve disabled settings, and continue with direct inspection/tests if unavailable.'],
+      toolSelection: selectTaskTools({ objective: state.objective,
+        ...(role === 'reviewer' ? { needs: ['PATCH_REVIEW'] } : {}),
+        evidenceAvailable: evidence.length > 0,
+        outputBytes: evidence.reduce((sum, item) => sum + Buffer.byteLength(item.text, 'utf8'), 0),
+        protectedMaterial: true,
+      }, this.policy.optionalIntegrations),
+      evidence, excludedEvidence: selection.omissions.filter(id => !evidence.some(item => item.id === id)),
+      events: events.map(event => {
+        if (event.type !== 'DECISION_ACCEPTED') return { ...event };
+        // The canonical decision projection owns current meaning. History retains
+        // locators without replaying superseded statements as current instructions.
+        const { statement: _statement, ...reference } = event.payload as Record<string, unknown>;
+        const { hash, previousHash: _previousHash, ...metadata } = event;
+        return { ...metadata, payload: reference, sourceEventHash: hash, projection: 'DECISION_REFERENCE' };
+      }),
+      policyVersion: this.policy.policyVersion, fingerprint: sourceFingerprint, graphVersion: null,
+    };
+    return (choice: Choice) => {
+      const overhead = this.adapters.find(a => a.id === choice.agent)?.promptOverhead?.(role) ?? 0;
+      const allocation = allocateContext(choice, role, this.policy.mode, this.policy.complexity, this.policy.context, remaining, overhead);
+      return (snapshot: TaskState, assignment?: Event) => contextPackage({ ...input, task: { ...snapshot, decisions: undefined }, allocation,
+        events: assignment ? [...input.events, assignment] : input.events });
+    };
+  }
+  private selectContext(state: TaskState, choices: Choice[], role: 'lead' | 'reviewer', source: string, evidence: ContextEvidence[] = []) {
     try {
-      const window = choice.contextWindow;
-      const selection = this.store.contextEvidence(state.id, sourceFingerprint, state.objective);
-      const evidence: ContextEvidence[] = selection.evidence;
-      for (const item of additionalEvidence) {
-        const existing = evidence.find(e => e.id === item.id);
-        if (existing) existing.mandatory ||= item.mandatory;
-        else evidence.push(item);
+      const forChoice = this.prepareContext(state, role, source, evidence);
+      for (const choice of choices) {
+        const prepare = forChoice(choice);
+        let selection;
+        try {
+          selection = role === 'lead' ? this.store.assignForContext(state.id, state.revision, choice, prepare)
+            : { state, context: prepare(state) };
+        } catch (error) {
+          if (error instanceof InsufficientContext) continue;
+          throw error;
+        }
+        state = selection.state;
+        const context = selection.context;
+        const prompt = JSON.stringify(context);
+        state = this.append(state, 'CONTEXT_PACKAGED', { hash: context.hash, kind: context.kind, role,
+          evidence: context.evidence.map(e => e.id), toolSelection: context.toolSelection,
+          allocation: context.allocation, estimatedInput: Buffer.byteLength(prompt, 'utf8') });
+        return { state, choice, hash: context.hash, prompt };
       }
-      const input = {
-        task: { ...state, decisions: undefined }, decisions: state.decisions, role, question: state.objective,
-        constraints: ['Do not publish, commit, access credentials or delegate to other agents.', 'Work only in the assigned repository.', 'Reviewers must not change files.',
-          'Tool selection is optional advice, not permission or proof of use. Discover tools in this session, preserve disabled settings, and continue with direct inspection/tests if unavailable.'],
-        toolSelection: selectTaskTools({ objective: state.objective,
-          ...(role === 'reviewer' ? { needs: ['PATCH_REVIEW'] } : {}),
-          evidenceAvailable: evidence.length > 0,
-          outputBytes: evidence.reduce((sum, item) => sum + Buffer.byteLength(item.text, 'utf8'), 0),
-          protectedMaterial: true,
-        }, this.policy.optionalIntegrations),
-        evidence, excludedEvidence: selection.omissions.filter(id => !evidence.some(item => item.id === id)),
-        events: this.store.events(state.id).map(event => {
-          if (event.type !== 'DECISION_ACCEPTED') return { ...event };
-          // The canonical decision projection owns current meaning. History retains
-          // locators without replaying superseded statements as current instructions.
-          const { statement: _statement, ...reference } = event.payload as Record<string, unknown>;
-          const { hash, previousHash: _previousHash, ...metadata } = event;
-          return { ...metadata, payload: reference, sourceEventHash: hash, projection: 'DECISION_REFERENCE' };
-        }),
-        policyVersion: this.policy.policyVersion, fingerprint: sourceFingerprint, graphVersion: null,
-        allocation: { window, occupied: 0, host: Math.ceil(window * .05), output: Math.ceil(window * .1),
-          tools: Math.ceil(window * .15), margin: Math.ceil(window * .05),
-          ceiling: Math.floor(window * (this.policy.mode === 'FAST' ? .35 : .55)), remaining: window },
-      };
-      return contextPackage(input);
+      throw new InsufficientContext();
     } catch (error) {
-      this.append(state, 'TASK_BLOCKED', { reason: 'Context hydration failed; required evidence must be reconciled or the consultation split before another task' });
+      this.append(state, 'TASK_BLOCKED', { reason: error instanceof InsufficientContext
+        ? 'Context hydration failed: ' + error.message : 'Context hydration failed; reconcile evidence and policy before dispatch' });
       throw error;
     }
+  }
+  private async consultReviewers(state: TaskState, lead: Choice): Promise<TaskState> {
+    const excluded = [lead.agent], excludedQuotaPools: { provider: string; quotaPool: string }[] = [];
+    const maxAttempts = this.policy.review?.maxAttempts ?? 1;
+    let patch: Awaited<ReturnType<typeof exportPatch>> | undefined;
+    let reviewFingerprint: string | undefined;
+    const block = (reason: string) => this.append(state, 'TASK_BLOCKED', { reason });
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const environment = await this.environment();
+      const candidates = rankAgents(environment.choices, { role: 'reviewer', competence: this.policy.competence,
+        complexity: this.policy.complexity, excluded, excludedQuotaPools });
+      if (!candidates.length) {
+        if (!attempt) state = this.append(state, 'REVIEW_RECORDED', { outcome: 'UNAVAILABLE', findings: [], reason: 'No independent eligible agent installed' });
+        break;
+      }
+      const beforeExport = await repositorySnapshot(state.worktree!);
+      if (!patch) {
+        const test = this.store.readEvidence(state.tests.at(-1)!.evidence);
+        if (beforeExport.fingerprint !== test.version) return block('Source changed after observed verification; reconcile preserved worktree');
+        patch = await exportPatch(state.repository, state.worktree!, state.baseSha!);
+      } else if (beforeExport.fingerprint !== reviewFingerprint) return block('Source changed between review attempts; new verification required');
+      const snapshot = await repositorySnapshot(state.worktree!);
+      if (snapshot.sourceFingerprint !== beforeExport.sourceFingerprint) return block('Source changed during review patch export; new verification required');
+      reviewFingerprint ??= snapshot.fingerprint;
+      if (snapshot.fingerprint !== reviewFingerprint) return block('Review source changed; reconcile preserved worktree');
+      state = this.store.checkDecisionSources(state.id, state.revision, snapshot);
+      const patchBytes = await readFile(patch.path);
+      if (contentHash(patchBytes) !== patch.hash) return block('Review patch integrity changed; reconcile preserved artifacts');
+      if (!isUtf8(patchBytes)) return block('Patch contains non-UTF-8 text; exact review requires a compatible evidence representation');
+      const context = this.selectContext(state, candidates, 'reviewer', reviewFingerprint, [{
+        id: patch.hash, text: patchBytes.toString('utf8'), mandatory: true,
+      }]);
+      state = context.state;
+      const reviewer = context.choice;
+      if (await fingerprint(state.worktree!) !== reviewFingerprint) return block('Source changed before reviewer dispatch; new verification required');
+      const id = randomUUID();
+      state = this.append(state, 'REVIEW_ATTEMPT_STARTED', { id, choice: reviewer, contextHash: context.hash,
+        fingerprint: reviewFingerprint, patchHash: patch.hash, maxAttempts });
+      excluded.push(reviewer.agent);
+      let result: AgentResult;
+      try { result = await this.adapters.find(a => a.id === reviewer.agent)!.execute({
+        id, taskId: state.id, cwd: state.worktree!, role: 'reviewer', choice: reviewer, prompt: context.prompt,
+      }); }
+      catch { return block('Reviewer execution interrupted; reconcile processes and preserved worktree before further dispatch'); }
+      if (await fingerprint(state.worktree!) !== reviewFingerprint) return block('Reviewer modified repository; reconcile preserved worktree');
+      const outcome = reviewOutcomeSchema.safeParse(result.review);
+      const usable = result.availability === 'AVAILABLE' && outcome.success && result.resourceFeedback !== 'FAILED';
+      const availability = !usable && result.availability === 'AVAILABLE' ? 'EXECUTION_ERROR' : result.availability;
+      state = this.append(state, 'REVIEW_RECORDED', { agent: reviewer.agent, attemptId: id, availability,
+        ...(result.resourceFeedback === 'FAILED' ? { resourceFeedback: 'FAILED' } : {}),
+        ...(usable ? outcome.data! : { outcome: 'UNAVAILABLE', findings: [], reason:
+          result.availability === 'AVAILABLE' && result.resourceFeedback !== 'FAILED' ? 'Invalid reviewer result' : failureReason(result) }),
+      });
+      if (state.status === 'BLOCKED') return state;
+      if (usable || !retryableReviewFailure(availability)) break;
+      if (quotaReviewFailure(availability)) excludedQuotaPools.push({ provider: reviewer.provider, quotaPool: reviewer.quotaPool });
+    }
+    return state;
   }
   async start(directory: string, objective: string, checkpointOnly = false): Promise<TaskState> {
     const state = await this.create(directory, objective);
@@ -144,20 +239,22 @@ export class Runtime {
     const repository = state.repository;
     const environment = await this.environment();
     if (environment.digest !== state.environmentDigest || await fingerprint(repository) !== state.baseline) throw new Error('Environment or repository changed before dispatch');
-    const choice = selectAgent(environment.choices, { role: 'lead', competence: this.policy.competence,
-      complexity: this.policy.complexity, requiredContext: 2048, exact: this.policy.exact });
+    const candidates = rankAgents(environment.choices, { role: 'lead', competence: this.policy.competence,
+      complexity: this.policy.complexity, exact: this.policy.exact });
+    if (!candidates.length) throw new Error('No eligible agent/model/effort; no implicit fallback');
     await this.leased(state, async () => {
-      state = this.append(state, 'ASSIGNED', choice);
+      // Fence retries before Git changes the filesystem. Assignment follows exact package sizing.
+      state = this.append(state, 'DISPATCH_STARTED', {});
       const isolated = await prepareWorktree(repository);
       state = this.append(state, 'WORKTREE_CREATED', isolated);
       const leadSnapshot = await repositorySnapshot(isolated.path);
       const leadFingerprint = leadSnapshot.fingerprint;
       state = this.store.checkDecisionSources(state.id, state.revision, leadSnapshot);
-      const context = this.package(state, choice, 'lead', leadFingerprint);
-      state = this.append(state, 'CONTEXT_PACKAGED', { hash: context.hash, kind: context.kind,
-        evidence: context.evidence.map(e => e.id), role: 'lead', toolSelection: context.toolSelection });
+      const context = this.selectContext(state, candidates, 'lead', leadFingerprint);
+      const choice = context.choice;
+      state = context.state;
       const result = await this.adapters.find(a => a.id === choice.agent)!.execute({
-        id: randomUUID(), taskId: state.id, cwd: isolated.path, role: 'lead', choice, prompt: JSON.stringify(context),
+        id: randomUUID(), taskId: state.id, cwd: isolated.path, role: 'lead', choice, prompt: context.prompt,
       });
       if (result.availability !== 'AVAILABLE') {
         state = this.append(state, 'TASK_BLOCKED', { reason: 'Lead unavailable: ' + failureReason(result) + '; reconcile preserved worktree before reassignment' });
@@ -167,40 +264,19 @@ export class Runtime {
       state = this.append(state, 'LEAD_FINISHED', { evidence });
       state = await this.observedTest(state, 'lead-verification');
       state = this.store.checkDecisionSources(state.id, state.revision, await repositorySnapshot(isolated.path));
-      let reviewer: Choice | undefined;
-      const reviewEnvironment = await this.environment();
-      try { reviewer = selectAgent(reviewEnvironment.choices, { role: 'reviewer', competence: this.policy.competence,
-        complexity: this.policy.complexity, requiredContext: 2048, excluded: [choice.agent] }); } catch { /* single-agent is first-class */ }
-      if (reviewer) {
-        const reviewPatch = await exportPatch(repository, isolated.path, isolated.baseSha);
-        const reviewSnapshot = await repositorySnapshot(isolated.path);
-        const reviewFingerprint = reviewSnapshot.fingerprint;
-        state = this.store.checkDecisionSources(state.id, state.revision, reviewSnapshot);
-        const reviewContext = this.package(state, reviewer, 'reviewer', reviewFingerprint, [{
-          id: reviewPatch.hash, text: await readFile(reviewPatch.path, 'utf8'), mandatory: true,
-        }]);
-        state = this.append(state, 'CONTEXT_PACKAGED', { hash: reviewContext.hash, kind: reviewContext.kind,
-          evidence: reviewContext.evidence.map(e => e.id), role: 'reviewer', toolSelection: reviewContext.toolSelection });
-        const beforeReview = await fingerprint(isolated.path);
-        const review = await this.adapters.find(a => a.id === reviewer!.agent)!.execute({
-          id: randomUUID(), taskId: state.id, cwd: isolated.path, role: 'reviewer', choice: reviewer,
-          prompt: JSON.stringify(reviewContext),
-        });
-        if (await fingerprint(isolated.path) !== beforeReview) throw new Error('Reviewer modified repository; integration blocked');
-        state = this.append(state, 'REVIEW_RECORDED', review.availability === 'AVAILABLE' && review.review
-          ? { agent: reviewer.agent, ...review.review }
-          : { agent: reviewer.agent, outcome: 'UNAVAILABLE', findings: [], reason: failureReason(review) });
-        if (review.resourceFeedback === 'FAILED') {
-          state = this.append(state, 'TASK_BLOCKED', { reason: 'Scoped failure feedback was not persisted; repair environment storage and revalidate before further dispatch' });
-          return;
-        }
-      } else state = this.append(state, 'REVIEW_RECORDED', { outcome: 'UNAVAILABLE', findings: [], reason: 'No independent eligible agent installed' });
+      state = await this.consultReviewers(state, choice);
+      if (state.status === 'BLOCKED') return;
       if (state.reviews.some(r => r.outcome === 'BLOCKED' || r.outcome === 'REQUEST_CHANGES')) {
         state = this.append(state, 'TASK_BLOCKED', { reason: 'Unresolved material review findings' }); return;
       }
       if (!state.reviews.some(r => r.outcome === 'APPROVE')) state = await this.observedTest(state, 'compensating-verification');
+      const verifiedFingerprint = state.reviewAttempts?.[0]?.fingerprint ?? this.store.readEvidence(state.tests.at(-1)!.evidence).version;
+      const checkpointFingerprint = await fingerprint(isolated.path);
+      if (checkpointFingerprint !== verifiedFingerprint) {
+        state = this.append(state, 'TASK_BLOCKED', { reason: 'Verified source changed before checkpoint; new verification required' }); return;
+      }
       state = this.append(state, 'CHECKPOINT_SAVED', {
-        cursor: state.revision, fingerprint: await fingerprint(isolated.path), policyVersion: digest(this.policy),
+        cursor: state.revision, fingerprint: checkpointFingerprint, policyVersion: digest(this.policy),
         packageHash: context.hash, contextVersion: 1,
         ...(result.session ? { session: result.session } : {}),
       });
@@ -220,6 +296,10 @@ export class Runtime {
       if (state.checkpoint!.policyVersion !== digest(this.policy) || state.checkpoint!.fingerprint !== await fingerprint(state.worktree!)) throw new Error('Checkpoint invalid; source or policy changed');
       if (state.baseline !== await fingerprint(state.repository)) throw new Error('Repository baseline drift');
       const patch = await exportPatch(state.repository, state.worktree!, state.baseSha!);
+      const review = state.reviewAttempts?.[0];
+      if (review && patch.hash !== review.patchHash) {
+        return this.append(state, 'TASK_BLOCKED', { reason: 'Exported patch differs from the patch sent for review; reconcile preserved artifacts' });
+      }
       state = this.append(state, 'PATCH_EXPORTED', patch);
       return state;
     });
@@ -259,6 +339,8 @@ export class Runtime {
       id, status: state.status, tests: state.tests,
       independentReview: state.reviews.some(r => r.agent !== state.assignment?.agent && r.outcome === 'APPROVE'),
       reviews: state.reviews, degraded: state.degraded,
+      reviewAttempts: state.reviewAttempts ?? [],
+      estimatedContextInput: state.estimatedContextInput,
       engineeringDecisions: state.decisions ?? [],
       humanDecisions: state.integration ? [state.integration] : [],
       toolSelections: this.store.events(id).filter(e => e.type === 'CONTEXT_PACKAGED').map(e => e.payload),

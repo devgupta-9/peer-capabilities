@@ -1,4 +1,5 @@
 /reports/
+/graphify-out/
 /state/
 /skills/
 **/__pycache__/

@@ -66,6 +66,114 @@ Native SQLite uses the APIs documented for
 Provider filesystem/tool/recursion enforcement remains a live certification gate;
 neither prompts nor change-detection tripwires are a sandbox.
 
+## Using Graphify from a development session
+
+Graphify's MCP queries need a code index for the checkout being inspected. With
+Graphify's Python environment active, run the following from the repository root
+to build or refresh it locally.
+
+```sh
+python -m graphify extract . --code-only --no-cluster --no-dedup --exclude ".superpowers/**"
+```
+
+Set `project_path` to that repository when calling `query_graph`. For example,
+query `consultReviewers` at depth 1 to trace the runtime's review dispatch. The
+code-only index skips document extraction and uses local parsers. Git ignores
+`graphify-out/`. Inspect source directly for constructs the parser skips.
+The host can make these queries today. The runtime records tool recommendations;
+its automatic Graphify connector remains planned.
+
+## Adaptive context budgets
+
+FAST and STANDARD set retrieval preferences. Both protect the task constraints,
+decisions, required evidence and current review patch. An optional `context`
+field inside the runtime configuration's `policy` object overrides defaults.
+For example, this profile reserves output for one exact provider/model pair and
+limits the combined context packages for a task.
+
+```json
+{
+  "context": {
+    "version": 1,
+    "taskInputBudget": 120000,
+    "presets": {
+      "FAST": { "targetPercent": 30, "maxInput": 32000 }
+    },
+    "models": [
+      { "provider": "example", "model": "example-model", "outputReserve": 4096 }
+    ]
+  }
+}
+```
+
+Substitute the provider and model identifiers reported by discovery. Version 1
+sets a default retrieval target from the preset, role and complexity. Setting
+`targetPercent` overrides that target as a percentage of the window. Mandatory
+material can exceed the target. Optional evidence fits below it and the package
+lists omitted evidence IDs. Model and preset `maxInput` values are hard ceilings.
+The smaller ceiling applies.
+
+Usable capacity starts at the discovered model window. Host instructions,
+output, tool results, the safety margin and known adapter-added instructions
+each reserve space. The model profile accepts `hostReserve`, `outputReserve`,
+`toolReserve`, and `safetyMargin` in estimated input units. These dispatches
+start fresh sessions, so prior session occupancy is zero. Resource-bound models
+also respect the smaller verified catalog/profile window.
+
+The scheduler tries eligible choices in policy order and sizes the complete
+package before invoking a candidate. A candidate that cannot fit consumes no
+review attempt or task budget. An explicit lead selection remains binding.
+When every eligible candidate is too small, the task records
+`INSUFFICIENT_CONTEXT` and retains the evidence for a split consultation or
+a larger budget.
+
+`CONTEXT_PACKAGED` records the allocation and `estimatedInput` before each
+dispatch. The estimate charges one unit per UTF-8 byte of the serialized
+context, including JSON escaping and the package hash. `taskInputBudget` covers
+these packages across leads, reviewers and replacements. An interruption after
+the reservation leaves the charge in history. The task report exposes their sum
+as `estimatedContextInput`. Provider billing, hidden system prompts, cache hits
+and actual tokenizer counts require separate observations.
+
+Versions with these changes can reopen historical checkpoints. Tasks started
+with the new `DISPATCH_STARTED` event require an updated reader. Reopening an
+older checkpoint for patch export does not dispatch an agent or add a charge.
+
+## Bounded reviewer replacement
+
+To allow a second reviewer attempt, merge this object into the existing `policy`
+object in the runtime configuration.
+
+```json
+{ "review": { "maxAttempts": 2 } }
+```
+
+`maxAttempts` counts the initial reviewer. The default is 1 and the supported
+range is 1–4. Each replacement requires another eligible adapter identity. The
+built-in CLI currently has two live adapter types, Codex and Antigravity. With
+one leading and the other unavailable, the CLI runs compensating verification.
+The runtime library can use additional registered adapters. Local fixture tests
+exercise replacement with three or more identities.
+
+After a confirmed quota, rate, login, model, service or CLI availability failure,
+the scheduler refreshes discovery and skips previously attempted reviewers.
+A quota or rate failure also excludes that provider's affected quota pool for
+this review. Approval, change requests and blocking findings end consultation.
+Timeouts, policy denials and ambiguous results end the replacement loop.
+An interrupted invocation, source drift or failed resource-feedback write
+requires reconciliation. A replacement cannot clear a material objection.
+
+The task report lists attempts, exact selections, context hashes, source
+fingerprints, patch hashes and outcomes. A later independent approval can coexist
+with an earlier degraded attempt. With no independent approval, the runtime
+records compensating verification before a task can proceed. Each reviewed
+patch must retain its exact bytes through export. The current review context
+supports UTF-8 Git patch text, including Git's text encoding of binary patches.
+
+Existing task histories still replay. Tasks containing `REVIEW_ATTEMPT_STARTED`
+require a version of the runtime that understands this event. Use that version
+when reopening their task databases.
+
 ## Scoped resource doctor
 
 For an existing repository environment with opt-in resource bindings:
@@ -140,9 +248,10 @@ node bin/peer-capabilities.mjs run --repo REPOSITORY --config runtime.json --obj
 node bin/peer-capabilities.mjs resume --repo REPOSITORY --config runtime.json --id TASK_ID
 node bin/peer-capabilities.mjs status --repo REPOSITORY --config runtime.json --id TASK_ID
 ```
-run selects the lead and attempts one independent review; failure triggers
-compensating verification, never a consensus claim. --checkpoint-only stops at
-a safe checkpoint. Resume exports and verifies a patch, not an automatic merge.
+By default, `run` selects the lead and attempts one independent review when an
+eligible reviewer exists. Unavailable review triggers compensating verification.
+`--checkpoint-only` stops at a durable checkpoint. Resume exports and verifies
+the patch. Integration requires a separate approval.
 Task state, worktrees and patches live under the repository's common Git directory.
 Full policy and dirty-source fingerprints are checked before export/integration.
 Tests currently prove restart through separate driver processes; arbitrary mid-tool

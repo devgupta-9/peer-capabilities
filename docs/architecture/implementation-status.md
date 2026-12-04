@@ -1,5 +1,51 @@
 # Implementation ledger
 
+### 2026-11-24 — Phase 5 adaptive context allocation
+
+Lead and reviewer dispatch now size the full serialized package for each eligible
+model in scheduler order. Preset, role, complexity, model window, reserves and
+remaining task input determine the allocation. Required evidence can exceed the
+soft retrieval target. When no eligible model fits the hard limits, the task
+records a blocked result before provider execution. An explicit model selection
+remains binding.
+
+Each packaged context reserves its estimated input in the same SQLite transaction
+as its event. Reopen and replay preserve the total. Candidates rejected during
+sizing consume neither an assignment nor a review attempt. Current
+adapters use fresh sessions; provider usage and cache telemetry remain unmeasured.
+[Configuration and compatibility](../runtime-guide.md#adaptive-context-budgets)
+
+On 2026-12-03 the Windows build on Node 24.18.0 passed all 311 tests, including
+ten adaptive allocation regressions and the installed-package test. The suite ran
+from `peer-agents` with `npm exec --call="node --test --test-concurrency=1 test/*.test.mjs"`.
+This gives the package-install test its npm launcher and limits concurrency on
+the development machine. The dependency audit reported zero production
+vulnerabilities. The package dry run included the allocator in a 101-file
+package and excluded the local Graphify index. Cross-platform CI and live
+provider qualification for this increment remain pending.
+
+2026-11-22 adds bounded reviewer replacement to the development runtime. Operators
+can set a budget of 1–4 attempts. After a confirmed availability failure, the
+scheduler discovers eligible reviewers again and excludes attempted agents and
+affected quota pools. Each attempt binds the exact selection, context, worktree
+fingerprint and patch hash to task history. A different export on resume blocks
+integration. A failed resource-feedback write blocks progress in the same
+transaction that records the review outcome. Older histories remain readable.
+
+Replacement runs through the generic adapter registry. The stock two-adapter
+CLI can perform one independent review or use compensating verification when
+that reviewer is unavailable. Multi-reviewer replacement currently has fixture
+coverage. [Configuration and limitations](../runtime-guide.md#bounded-reviewer-replacement)
+
+Windows verification on Node 24.18.0 passed type-checking, compilation and all
+301 tests. Regressions cover availability classification, quota-pool aliases,
+interrupted attempts, failed feedback, legacy review replay and an export whose
+bytes change while its worktree fingerprint stays the same. The publication
+scan checked 184 files with zero findings. The production dependency audit
+reported zero vulnerabilities. The package dry run included 99 files and
+excluded the local Graphify index. This increment is local and uncommitted.
+Remote CI, deployment and live-provider qualification remain pending.
+
 2026-11-18 release update: the source-dependency, evidence-archival and durable
 invocation slices were committed on `phase1-runtime`, passed all four exact-commit
 CI jobs and were deployed to the three existing Codex/Antigravity bridge launchers.

@@ -31,6 +31,8 @@ export type AgentResult = {
 };
 export interface AgentAdapter {
   readonly id: string;
+  /** Conservative input units for instructions this adapter adds outside the serialized context. */
+  promptOverhead?(role: Role): number;
   discover(): Promise<{ observation: Observation; choices: Choice[]; resourceContext?: ResourceContext }>;
   execute(input: Invocation): Promise<AgentResult>;
   loginInstructions(): string;
@@ -38,6 +40,11 @@ export interface AgentAdapter {
 export type Review = {
   agent?: string; outcome: 'APPROVE' | 'REQUEST_CHANGES' | 'BLOCKED' | 'UNAVAILABLE';
   findings: string[]; reason?: string;
+  attemptId?: string; availability?: Availability; resourceFeedback?: 'FAILED';
+};
+export type ReviewAttempt = {
+  id: string; choice: Choice; contextHash: string; fingerprint: string; patchHash: string; maxAttempts: number;
+  availability?: Availability; outcome?: Review['outcome'];
 };
 export type TestRecord = { phase: string; passed: boolean; command: string[]; evidence: string };
 export type TaskState = {
@@ -46,6 +53,9 @@ export type TaskState = {
   status: 'CREATED' | 'RUNNING' | 'CHECKPOINTED' | 'READY' | 'INTEGRATING' | 'COMPLETE' | 'BLOCKED';
   assignment?: Choice; worktree?: string; baseSha?: string; leadFinished: boolean;
   tests: TestRecord[]; reviews: Review[]; notes: string[]; degraded: boolean;
+  reviewAttempts?: ReviewAttempt[];
+  estimatedContextInput?: number;
+  contextInputBudget?: number;
   decisions?: Decision[];
   checkpoint?: Record<string, unknown>;
   patch?: { path: string; hash: string; bytes: number };

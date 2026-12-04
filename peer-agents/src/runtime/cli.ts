@@ -17,6 +17,8 @@ import { selectTaskTools } from '../tool-selection.js';
 import { registerTaskToolSelector } from '../tool-selection-host.js';
 import { McpServer } from '@modelcontextprotocol/server';
 import { storageSelectionSchema, storagePlanSchema } from './evidence-storage.js';
+import { reviewPolicySchema } from './review-policy.js';
+import { contextPolicySchema } from './context-allocation.js';
 
 const configSchema = z.object({
   agents: z.array(adapterConfigSchema),
@@ -26,6 +28,8 @@ const configSchema = z.object({
     complexity: z.enum(['low', 'medium', 'high']), testCommand: z.array(z.string().min(1)).min(1),
     exact: z.object({ agent: z.string(), model: z.string(), effort: z.string() }).optional(),
     optionalIntegrations: z.record(z.string(), z.boolean()).optional(),
+    review: reviewPolicySchema.optional(),
+    context: contextPolicySchema.optional(),
   }).strict(),
 }).strict();
 const json = async (file: string) => JSON.parse(await readFile(path.resolve(file), 'utf8'));

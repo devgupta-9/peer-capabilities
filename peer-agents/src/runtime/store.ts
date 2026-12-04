@@ -5,7 +5,9 @@ import * as z from 'zod/v4';
 import { assertNonSecret } from '../security.js';
 import { database, transaction } from './database.js';
 import { canonical, contentHash, digest } from './identity.js';
-import type { Choice, TaskState } from './contracts.js';
+import { availability, type Choice, type TaskState } from './contracts.js';
+import { reviewPolicySchema, retryableReviewFailure, quotaReviewFailure } from './review-policy.js';
+import { recordedAllocationSchema } from './context-allocation.js';
 import { approvalGrantSchema } from './approval.js';
 import { taskToolPlanSchema } from '../tool-selection.js';
 import { resourceAssignmentSchema } from './resource-routing.js';
@@ -36,11 +38,22 @@ const schemas = {
   DECISION_ACCEPTED: acceptedDecisionSchema,
   DECISIONS_INVALIDATED: decisionInvalidationSchema,
   DECISION_SOURCES_CHECKED: decisionSourceCheckSchema,
+  DISPATCH_STARTED: z.object({}).strict(),
   WORKTREE_CREATED: z.object({ path: text, baseSha: text }).strict(),
-  CONTEXT_PACKAGED: z.object({ hash: text, kind: z.enum(['FULL', 'DELTA']), evidence: z.array(text), role: text.optional(), toolSelection: taskToolPlanSchema.optional() }).strict(),
+  CONTEXT_PACKAGED: z.object({ hash: text, kind: z.enum(['FULL', 'DELTA']), evidence: z.array(text), role: text.optional(),
+    toolSelection: taskToolPlanSchema.optional(), allocation: recordedAllocationSchema.optional(), estimatedInput: z.int().positive().optional(),
+  }).strict().refine(p => p.allocation ? p.role === p.allocation.role && p.estimatedInput !== undefined && p.estimatedInput <= p.allocation.limit
+    : p.estimatedInput === undefined, 'Invalid context package charge'),
   LEAD_FINISHED: z.object({ evidence: text }).strict(),
   TEST_RECORDED: z.object({ phase: text, passed: z.boolean(), command: z.array(text).min(1), evidence: text }).strict(),
-  REVIEW_RECORDED: z.object({ agent: text.optional(), outcome: z.enum(['APPROVE', 'REQUEST_CHANGES', 'BLOCKED', 'UNAVAILABLE']), findings: z.array(text), reason: text.optional() }).strict(),
+  REVIEW_ATTEMPT_STARTED: z.object({ id: z.uuid(), choice, contextHash: z.string().regex(/^[a-f0-9]{64}$/),
+    fingerprint: z.string().regex(/^[a-f0-9]{64}$/), patchHash: z.string().regex(/^[a-f0-9]{64}$/),
+    maxAttempts: reviewPolicySchema.shape.maxAttempts }).strict(),
+  REVIEW_RECORDED: z.object({ agent: text.optional(), outcome: z.enum(['APPROVE', 'REQUEST_CHANGES', 'BLOCKED', 'UNAVAILABLE']),
+    findings: z.array(text), reason: text.optional(), attemptId: z.uuid().optional(), availability: availability.optional(),
+    resourceFeedback: z.literal('FAILED').optional(),
+  }).strict().refine(p => Boolean(p.attemptId) === Boolean(p.availability)
+    && (!p.resourceFeedback || (p.attemptId && p.outcome === 'UNAVAILABLE'))),
   CHECKPOINT_SAVED: z.object({ cursor: z.number().int(), fingerprint: text, policyVersion: text, packageHash: text, contextVersion: z.number().int(), session: text.optional() }).strict(),
   PATCH_EXPORTED: z.object({ path: text, hash: text, bytes: z.number().int().positive() }).strict(),
   INTEGRATION_AUTHORIZED: z.object({ operationDigest: text, actor: text }).strict(),
@@ -54,7 +67,11 @@ export type Event = {
   type: keyof typeof schemas; expectedRevision: number; causation: string | null;
   classification: 'PROJECT'; payload: unknown; previousHash: string; hash: string;
 };
-function reduce(state: TaskState | undefined, event: Event): TaskState {
+function matchesContextRecipient(allocation: z.infer<typeof recordedAllocationSchema>, selected: Choice) {
+  return allocation.agent === selected.agent && allocation.provider === selected.provider && allocation.model === selected.model &&
+    allocation.effort === selected.effort && allocation.window === selected.contextWindow;
+}
+function reduce(state: TaskState | undefined, event: Event, priorEvent?: Event): TaskState {
   const payload = schemas[event.type].parse(event.payload);
   if (event.type === 'TASK_CREATED') {
     if (state) throw new Error('Task already created');
@@ -64,6 +81,10 @@ function reduce(state: TaskState | undefined, event: Event): TaskState {
   if (!state || state.status === 'COMPLETE') throw new Error('Invalid task transition');
   const next = structuredClone(state);
   next.revision = event.sequence; next.contextVersion++;
+  const pendingReview = next.reviewAttempts?.find(attempt => !attempt.outcome);
+  if (pendingReview && ['CHECKPOINT_SAVED', 'PATCH_EXPORTED', 'INTEGRATION_AUTHORIZED', 'INTEGRATION_STARTED', 'TASK_COMPLETED'].includes(event.type)) {
+    throw new Error('Pending review requires reconciliation; task cannot advance');
+  }
   switch (event.type) {
     case 'ASSIGNED': next.assignment = payload as Choice; next.status = 'RUNNING'; break;
     case 'NOTE_RECORDED': next.notes.push(schemas.NOTE_RECORDED.parse(payload).note); break;
@@ -71,18 +92,79 @@ function reduce(state: TaskState | undefined, event: Event): TaskState {
     case 'DECISION_ACCEPTED': next.decisions = acceptDecision(next.decisions ?? [], schemas.DECISION_ACCEPTED.parse(payload), event.at, event.sequence); break;
     case 'DECISIONS_INVALIDATED': next.decisions = invalidateDecisions(next.decisions ?? [], schemas.DECISIONS_INVALIDATED.parse(payload)); break;
     case 'DECISION_SOURCES_CHECKED': next.decisions = checkDecisionSources(next.decisions ?? [], schemas.DECISION_SOURCES_CHECKED.parse(payload)); break;
+    case 'DISPATCH_STARTED':
+      if (next.status !== 'CREATED') throw new Error('Task already started');
+      next.status = 'RUNNING'; break;
     case 'WORKTREE_CREATED': {
       const p = schemas.WORKTREE_CREATED.parse(payload); next.worktree = p.path; next.baseSha = p.baseSha; break;
     }
+    case 'CONTEXT_PACKAGED': {
+      const p = schemas.CONTEXT_PACKAGED.parse(payload);
+      if (!p.allocation || p.estimatedInput === undefined) {
+        if (next.estimatedContextInput !== undefined) throw new Error('Missing context package charge');
+        break;
+      }
+      const spent = next.estimatedContextInput ?? 0;
+      const budget = p.allocation.taskInputBudget;
+      if (next.status !== 'RUNNING' || (p.role === 'lead' && (!next.assignment || !matchesContextRecipient(p.allocation, next.assignment)))) {
+        throw new Error('Invalid context package recipient or task state');
+      }
+      if ((next.estimatedContextInput !== undefined && next.contextInputBudget !== budget) ||
+          (budget !== undefined && p.allocation.remaining !== budget - spent)) {
+        throw new Error('Context package charge does not match remaining task budget');
+      }
+      if (budget !== undefined) next.contextInputBudget = budget;
+      next.estimatedContextInput = z.int().parse(spent + p.estimatedInput); break;
+    }
     case 'LEAD_FINISHED': next.leadFinished = true; break;
     case 'TEST_RECORDED': next.tests.push(schemas.TEST_RECORDED.parse(payload)); break;
+    case 'REVIEW_ATTEMPT_STARTED': {
+      const attempt = schemas.REVIEW_ATTEMPT_STARTED.parse(payload), attempts = next.reviewAttempts ?? [];
+      const previous = attempts.at(-1), c = attempt.choice;
+      const context = priorEvent?.type === 'CONTEXT_PACKAGED' ? schemas.CONTEXT_PACKAGED.parse(priorEvent.payload) : undefined;
+      if (context?.role !== 'reviewer' || context.hash !== attempt.contextHash || !context.evidence.includes(attempt.patchHash) ||
+        (context.allocation && !matchesContextRecipient(context.allocation, c as Choice))) {
+        throw new Error('Review attempt requires the recorded reviewer context and patch');
+      }
+      if (next.status !== 'RUNNING' || !next.leadFinished || !next.tests.length || next.tests.some(t => !t.passed) || pendingReview ||
+        next.reviews.some(r => r.outcome !== 'UNAVAILABLE') || attempts.length >= attempt.maxAttempts ||
+        c.agent === next.assignment?.agent || !c.roles.includes('reviewer') || !c.efforts.includes(c.effort) ||
+        !['AUTHENTICATED', 'NOT_REQUIRED'].includes(c.authentication) || !['AVAILABLE', 'AVAILABLE_LIMITED', 'QUOTA_LOW'].includes(c.availability) ||
+        (c.resource && (c.resource.scope.role !== 'reviewer' || c.resource.scope.effort !== c.effort)) ||
+        attempts.some(a => a.id === attempt.id || a.choice.agent === c.agent) ||
+        (previous && (previous.fingerprint !== attempt.fingerprint || previous.patchHash !== attempt.patchHash || previous.maxAttempts !== attempt.maxAttempts)) ||
+        (previous && (previous.outcome !== 'UNAVAILABLE' || !previous.availability || !retryableReviewFailure(previous.availability))) ||
+        attempts.some(a => a.availability && quotaReviewFailure(a.availability) && a.choice.provider === c.provider && a.choice.quotaPool === c.quotaPool)) {
+        throw new Error('Invalid review attempt transition');
+      }
+      next.reviewAttempts = [...attempts, { ...attempt, choice: c as Choice }]; break;
+    }
     case 'REVIEW_RECORDED': {
-      const p = schemas.REVIEW_RECORDED.parse(payload); next.reviews.push(p);
+      const p = schemas.REVIEW_RECORDED.parse(payload);
+      if (p.attemptId || next.reviewAttempts) {
+        if (next.status !== 'RUNNING' || !pendingReview || p.attemptId !== pendingReview.id || p.agent !== pendingReview.choice.agent ||
+          (p.outcome === 'UNAVAILABLE') === (p.availability === 'AVAILABLE')) throw new Error('Review completion does not match its pending attempt');
+        pendingReview.availability = p.availability; pendingReview.outcome = p.outcome;
+      }
+      next.reviews.push(p);
       if (p.outcome === 'UNAVAILABLE') next.degraded = true;
+      if (p.resourceFeedback === 'FAILED') {
+        next.status = 'BLOCKED';
+        next.notes.push('Scoped failure feedback was not persisted; repair environment storage and revalidate before further dispatch');
+      }
       break;
     }
-    case 'CHECKPOINT_SAVED': next.checkpoint = schemas.CHECKPOINT_SAVED.parse(payload); next.status = 'CHECKPOINTED'; break;
-    case 'PATCH_EXPORTED': next.patch = schemas.PATCH_EXPORTED.parse(payload); next.status = 'READY'; break;
+    case 'CHECKPOINT_SAVED': {
+      const checkpoint = schemas.CHECKPOINT_SAVED.parse(payload), review = next.reviewAttempts?.[0];
+      if (review && (next.status !== 'RUNNING' || checkpoint.fingerprint !== review.fingerprint ||
+        next.reviews.some(r => r.outcome === 'BLOCKED' || r.outcome === 'REQUEST_CHANGES'))) throw new Error('Cannot checkpoint reviewed source');
+      next.checkpoint = checkpoint; next.status = 'CHECKPOINTED'; break;
+    }
+    case 'PATCH_EXPORTED': {
+      const patch = schemas.PATCH_EXPORTED.parse(payload), review = next.reviewAttempts?.[0];
+      if (review && (next.status !== 'CHECKPOINTED' || patch.hash !== review.patchHash)) throw new Error('Export requires the checkpointed review patch');
+      next.patch = patch; next.status = 'READY'; break;
+    }
     case 'INTEGRATION_AUTHORIZED':
       if (next.status !== 'READY' || !next.patch) throw new Error('No verified patch ready');
       next.integration = { ...schemas.INTEGRATION_AUTHORIZED.parse(payload), integrated: false }; break;
@@ -128,6 +210,14 @@ export class TaskStore {
     return this.append(randomUUID(), 0, 'TASK_CREATED', input);
   }
   append(id: string, expected: number, type: string, payload: unknown, actor = 'runtime'): TaskState {
+    return this.transition(id, expected, type, payload, actor, state => state);
+  }
+  /** Use the actual event and next projection to size the lead package. A sizing failure rolls back the assignment. */
+  assignForContext<T>(id: string, expected: number, choice: Choice, hydrate: (state: TaskState, event: Event) => T) {
+    return this.transition(id, expected, 'ASSIGNED', choice, 'runtime', (state, event) => ({ state, context: hydrate(state, event) }));
+  }
+  private transition<T>(id: string, expected: number, type: string, payload: unknown, actor: string,
+    result: (state: TaskState, event: Event) => T): T {
     if (type === 'INTEGRATION_AUTHORIZED') throw new Error('Unsigned legacy approval is replay-only; trusted host approval required');
     if (!(type in schemas)) throw new Error('Unknown event type');
     assertNonSecret({ payload, actor });
@@ -144,11 +234,11 @@ export class TaskStore {
         at: new Date().toISOString(), type: type as keyof typeof schemas, expectedRevision: expected,
         causation: prior?.id ?? null, classification: 'PROJECT' as const, payload, previousHash: prior?.hash ?? '' };
       const event: Event = { ...unsigned, hash: digest(unsigned) };
-      const state = reduce(previous, event);
+      const state = reduce(previous, event, prior);
       this.db.prepare('INSERT INTO events VALUES (?,?,?)').run(id, event.sequence, canonical(event));
       this.db.prepare('INSERT INTO tasks VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,state=excluded.state')
         .run(id, state.revision, canonical(state));
-      return state;
+      return result(state, event);
     });
   }
   get(id: string): TaskState {
@@ -163,13 +253,13 @@ export class TaskStore {
   }
   replay(id: string): TaskState {
     let state: TaskState | undefined;
-    let previous = '';
+    let previous: Event | undefined;
     for (const event of this.events(id)) {
       const { hash, ...unsigned } = event;
-      if (event.schemaVersion !== 1 || event.sequence !== (state?.revision ?? 0) + 1 || event.previousHash !== previous || digest(unsigned) !== hash) {
+      if (event.schemaVersion !== 1 || event.sequence !== (state?.revision ?? 0) + 1 || event.previousHash !== (previous?.hash ?? '') || digest(unsigned) !== hash) {
         throw new Error('Corrupt event history; mutation stopped');
       }
-      state = reduce(state, event); previous = hash;
+      state = reduce(state, event, previous); previous = event;
       if (event.type === 'DECISION_ACCEPTED') this.validateDecisionEvidence(event.payload);
       if (event.type === 'EVIDENCE_LINKED') this.readEvidence(schemas.EVIDENCE_LINKED.parse(event.payload).evidence);
     }

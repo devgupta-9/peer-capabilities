@@ -531,6 +531,39 @@ test('auth, service, malformed, cancelled and timed out invocations persist norm
   }
 });
 
+test('reviewer replacement may use provider error diagnostics but never partial or malformed output', async () => {
+  const reviewMessage = { type: 'item.completed', item: { type: 'agent_message', text: 'quota exhausted' } };
+  const agyError = { event: 'result', result: { status: 'ERROR', error: 'quota exhausted' } };
+  const agyMalformedReview = { event: 'result', result: { status: 'SUCCESS', response: 'authentication required' } };
+  for (const [provider, capture, expected] of [
+    ['codex', { stderr: 'permission denied: authentication required (HTTP 429)' }, 'POLICY_BLOCKED'],
+    ['codex', { stderr: 'HTTP 429' }, 'RATE_LIMITED'],
+    ['codex', { stderr: 'unexpected failure at line 429' }, 'EXECUTION_ERROR'],
+    ['codex', { stderr: 'quota exhausted', stdoutTruncated: true }, 'EXECUTION_ERROR'],
+    ['codex', { stderr: 'please log in', stderrTruncated: true }, 'EXECUTION_ERROR'],
+    ['codex', { stderr: 'quota exhausted', cancelled: true }, 'TIMEOUT'],
+    ['codex', { stdout: JSON.stringify(reviewMessage), stderr: 'quota exhausted' }, 'EXECUTION_ERROR'],
+    ['codex', { code: 0, stdout: 'authentication required' }, 'EXECUTION_ERROR'],
+    ['codex', { stdout: JSON.stringify({ type: 'turn.failed', error: { message: 'rate limit exceeded' } }) }, 'RATE_LIMITED'],
+    ['antigravity', { code: 0, stdout: JSON.stringify(agyError) }, 'QUOTA_EXHAUSTED'],
+    ['antigravity', { code: 0, stdout: JSON.stringify({ ...agyError, result: { ...agyError.result, response: 'Partial review' } }) }, 'EXECUTION_ERROR'],
+    ['antigravity', { code: 0, stdout: JSON.stringify(agyMalformedReview) }, 'EXECUTION_ERROR'],
+    ['antigravity', { stdout: JSON.stringify({ ...agyError, result: { ...agyError.result, denied_actions: ['command'] } }) }, 'POLICY_BLOCKED'],
+    ['antigravity', { stdout: [JSON.stringify({ event: 'step_update' }), JSON.stringify(agyError)].join('\n') }, 'EXECUTION_ERROR'],
+  ]) {
+    const choice = { agent: provider, model: 'fixture-model', effort: 'high', efforts: ['high'],
+      provider: 'fixture-provider', contextWindow: 50000, authentication: 'AUTHENTICATED', availability: 'AVAILABLE' };
+    const adapter = new ProviderAdapter({ id: provider, executable: process.execPath, experimental: true }, undefined, async () => ({
+      code: 1, stdout: '', stderr: '', timedOut: false, cancelled: false,
+      stdoutTruncated: false, stderrTruncated: false, durationMs: 1, ...capture,
+    }));
+    adapter.discover = async () => ({ observation: {}, choices: [choice] });
+    const result = await adapter.execute({ id: 'review', taskId: 'fixture', cwd: process.cwd(), role: 'reviewer', choice, prompt: 'Review fixture' });
+    assert.equal(result.availability, expected, JSON.stringify(capture));
+    assert.equal(result.review, undefined);
+  }
+});
+
 test('success and preflight rejection cannot mint, renew or revoke scoped proof', async t => {
   const f = await fixture(t); const original = f.record();
   const selected = selectAgent((await f.adapter.discover()).choices, request);

@@ -6,7 +6,7 @@ test('Antigravity runtime rejects soft denials and ambiguous terminal results', 
   const { ProviderAdapter } = await load();
   const final = { event: 'result', result: { status: 'SUCCESS', response: 'Approved' } };
   const choice = { agent: 'antigravity', model: 'fixture-high', effort: 'high', efforts: ['high'],
-    authentication: 'AUTHENTICATED', availability: 'AVAILABLE' };
+    provider: 'fixture-provider', contextWindow: 50000, authentication: 'AUTHENTICATED', availability: 'AVAILABLE' };
   for (const [events, stderr, expected] of [
     [[final], '', 'AVAILABLE'],
     [[final], 'command permission auto-denied', 'POLICY_BLOCKED'],
@@ -37,7 +37,8 @@ test('Codex reviews require a completed turn and reject failed, unfinished, or m
   const { ProviderAdapter } = await load();
   const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ outcome: 'APPROVE', findings: [] }) } };
   const completed = { type: 'turn.completed', usage: {} };
-  const choice = { agent: 'codex', model: 'fixture-model', effort: 'high', efforts: ['high'], authentication: 'AUTHENTICATED', availability: 'AVAILABLE' };
+  const choice = { agent: 'codex', model: 'fixture-model', effort: 'high', efforts: ['high'],
+    provider: 'fixture-provider', contextWindow: 50000, authentication: 'AUTHENTICATED', availability: 'AVAILABLE' };
   for (const [events, expected] of [
     [[message, completed], 'AVAILABLE'],
     [[message, { type: 'turn.failed', error: { message: 'fixture failure' } }], 'EXECUTION_ERROR'],
