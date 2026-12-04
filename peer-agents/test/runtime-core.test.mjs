@@ -60,16 +60,22 @@ test('adaptive context never silently drops mandatory evidence and invalid sessi
   const { contextPackage } = await load();
   const input = {
     task: { id: 't', revision: 2 }, question: 'review', role: 'reviewer', constraints: ['never publish'],
-    evidence: [{ id: 'e1', text: 'important', mandatory: true }], events: [{ sequence: 2 }],
+    evidence: [{ id: 'e1', text: 'important', mandatory: true }], events: [{ sequence: 1 }, { sequence: 2 }], recipient: 'review-recipient',
     policyVersion: '1', fingerprint: 'repo', graphVersion: null,
     allocation: { window: 10000, occupied: 100, host: 200, output: 1000, tools: 500, margin: 200, ceiling: 9000, remaining: 9000 },
   };
   const full = contextPackage(input);
   assert.equal(full.kind, 'FULL');
   assert.equal(full.allocation.usable, 8000);
-  const checkpoint = { session: 'session', packageHash: full.hash, cursor: 1, policyVersion: '1', fingerprint: 'repo', graphVersion: null, contextVersion: 1 };
+  const checkpoint = { taskId: 't', role: 'reviewer', recipient: 'review-recipient', session: 'session', packageHash: full.hash, cursor: 2, policyVersion: '1', fingerprint: 'repo', graphVersion: null, contextVersion: 1 };
   assert.equal(contextPackage({ ...input, checkpoint, session: { id: 'session', valid: true, acknowledgedHash: full.hash } }).kind, 'DELTA');
   assert.equal(contextPackage({ ...input, checkpoint, session: { id: 'session', valid: false, acknowledgedHash: full.hash } }).kind, 'FULL');
+  const session = { id: 'session', valid: true, acknowledgedHash: full.hash };
+  for (const mismatch of [{ taskId: 'other' }, { role: 'lead' }, { recipient: 'other' }, { cursor: -1 },
+    { cursor: 3 }, { cursor: 1.5 }, { fingerprint: 'changed' }, { graphVersion: 'changed' }, { contextVersion: 2 }]) {
+    assert.equal(contextPackage({ ...input, checkpoint: { ...checkpoint, ...mismatch }, session }).kind, 'FULL');
+  }
+  assert.equal(contextPackage({ ...input, events: [{ sequence: 2 }], checkpoint, session }).kind, 'FULL');
   assert.throws(() => contextPackage({ ...input, evidence: [{ id: 'large', text: 'x'.repeat(50000), mandatory: true }] }), /INSUFFICIENT_CONTEXT/);
 });
 test('manifest separates desired state from secrets and rejects executable recipes', async () => {

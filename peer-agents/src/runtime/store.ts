@@ -41,6 +41,10 @@ const schemas = {
   DISPATCH_STARTED: z.object({}).strict(),
   WORKTREE_CREATED: z.object({ path: text, baseSha: text }).strict(),
   CONTEXT_PACKAGED: z.object({ hash: text, kind: z.enum(['FULL', 'DELTA']), evidence: z.array(text), role: text.optional(),
+    base: z.object({ packageHash: z.hash('sha256'), cursor: z.int().positive() }).strict().optional(),
+    basis: z.object({ recipient: z.hash('sha256'), fingerprint: text, cursor: z.int().positive(),
+      graphVersion: text.nullable(), contextVersion: z.int().positive(),
+      sessionDigest: z.hash('sha256').optional() }).strict().optional(),
     toolSelection: taskToolPlanSchema.optional(), allocation: recordedAllocationSchema.optional(), estimatedInput: z.int().positive().optional(),
   }).strict().refine(p => p.allocation ? p.role === p.allocation.role && p.estimatedInput !== undefined && p.estimatedInput <= p.allocation.limit
     : p.estimatedInput === undefined, 'Invalid context package charge'),
@@ -101,18 +105,22 @@ function reduce(state: TaskState | undefined, event: Event, priorEvent?: Event):
     case 'CONTEXT_PACKAGED': {
       const p = schemas.CONTEXT_PACKAGED.parse(payload);
       if (!p.allocation || p.estimatedInput === undefined) {
-        if (next.estimatedContextInput !== undefined) throw new Error('Missing context package charge');
+        if (next.estimatedContextInput !== undefined || p.basis || p.base) throw new Error('Missing context package charge');
         break;
       }
       const spent = next.estimatedContextInput ?? 0;
       const budget = p.allocation.taskInputBudget;
-      if (next.status !== 'RUNNING' || (p.role === 'lead' && (!next.assignment || !matchesContextRecipient(p.allocation, next.assignment)))) {
+      if ((next.status !== 'RUNNING' && !(next.status === 'CHECKPOINTED' && p.role === 'lead' && p.basis)) || (p.role === 'lead' && (!next.assignment || !matchesContextRecipient(p.allocation, next.assignment)))) {
         throw new Error('Invalid context package recipient or task state');
       }
       if ((next.estimatedContextInput !== undefined && next.contextInputBudget !== budget) ||
           (budget !== undefined && p.allocation.remaining !== budget - spent)) {
         throw new Error('Context package charge does not match remaining task budget');
       }
+      if (p.basis && (p.role !== 'lead' || p.basis.cursor !== event.sequence - 1 ||
+          (p.basis.sessionDigest !== undefined && next.status !== 'CHECKPOINTED'))) throw new Error('Invalid hydration basis');
+      if (p.base && (!p.basis?.sessionDigest || p.kind !== 'DELTA' || p.base.cursor >= p.basis.cursor) ||
+          p.basis && p.kind === 'DELTA' && !p.base) throw new Error('Invalid hydration delta reference');
       if (budget !== undefined) next.contextInputBudget = budget;
       next.estimatedContextInput = z.int().parse(spent + p.estimatedInput); break;
     }
@@ -250,6 +258,16 @@ export class TaskStore {
   }
   events(id: string): Event[] {
     return this.db.prepare('SELECT body FROM events WHERE task_id=? ORDER BY sequence').all(id).map(row => JSON.parse(String(row.body)) as Event);
+  }
+  /** Match a trusted adapter acknowledgement to the original lead delivery or a refresh for that session. */
+  leadHydrationBasis(id: string, acknowledgedHash: string, originalHash: unknown, recipient: string, sessionDigest: string) {
+    for (const event of this.events(id)) {
+      if (event.type !== 'CONTEXT_PACKAGED') continue;
+      const p = schemas.CONTEXT_PACKAGED.parse(event.payload);
+      if (p.hash === acknowledgedHash && p.role === 'lead' && p.basis?.recipient === recipient &&
+          (p.basis.sessionDigest ? p.basis.sessionDigest === sessionDigest : p.hash === originalHash)) return p.basis;
+    }
+    return undefined;
   }
   replay(id: string): TaskState {
     let state: TaskState | undefined;

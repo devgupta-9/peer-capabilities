@@ -1,5 +1,18 @@
 # Implementation ledger
 
+### 2026-12-04 — Live provider session qualification
+
+Named-session recall passed on Windows x64 with the registered Codex and Antigravity executables and the desktop Codex executable. The two Codex versions accepted different model selections. The adapters retain full hydration pending a verified conditional-delivery mechanism.
+[Exact versions, probe results and qualification gate](unified-context-baseline.md#live-provider-session-qualification-on-windows-x64)
+
+### 2026-12-04 — Phase 5 checkpoint validation and lead hydration
+
+The development CLI and task MCP can refresh a checkpointed lead before patch export.
+A session-aware adapter can deliver a delta after matching its retained package to a durable task event.
+Current Codex and Antigravity adapters return full context to the host. Restart, changed source,
+session loss, failed delivery and budget exhaustion are covered by fixture tests.
+[Command, transport contract and fallback behavior](unified-context-baseline.md#checkpointed-lead-hydration)
+
 ### 2026-11-24 — Phase 5 adaptive context allocation
 
 Lead and reviewer dispatch now size the full serialized package for each eligible

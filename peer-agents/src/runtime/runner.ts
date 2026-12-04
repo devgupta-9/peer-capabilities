@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { runCapture } from '../process.js';
 import { redact, assertNonSecret } from '../security.js';
 import type { AgentAdapter, AgentResult, Choice, Mode, TaskState } from './contracts.js';
-import { contextPackage, type ContextEvidence } from './context.js';
+import { contextPackage, type Checkpoint, type ContextEvidence } from './context.js';
 import { allocateContext, contextPolicySchema, InsufficientContext, type ContextPolicy } from './context-allocation.js';
 import { contentHash, digest } from './identity.js';
 import { exportPatch, fingerprint, repositorySnapshot, captureFileDependencies, integratePatch, prepareWorktree, repositoryRoot, repositoryIdentity } from './repository.js';
@@ -78,8 +78,12 @@ export class Runtime {
     }
     return next;
   }
+  private recipient(state: TaskState, choice: Choice) {
+    return digest({ task: state.id, environment: state.environmentDigest, policy: this.policy, role: 'lead', choice });
+  }
   private prepareContext(state: TaskState, role: 'lead' | 'reviewer', sourceFingerprint: string,
-    additionalEvidence: ContextEvidence[]) {
+    additionalEvidence: ContextEvidence[], continuation?: { checkpoint?: Checkpoint;
+      session: { id: string; valid: boolean; acknowledgedHash: string }; occupied: number }) {
     const events = this.store.events(state.id);
     const budget = this.policy.context?.taskInputBudget;
     if (budget !== undefined && events.some(e => e.type === 'CONTEXT_PACKAGED' && !('estimatedInput' in (e.payload as object)))) {
@@ -105,6 +109,10 @@ export class Runtime {
       }, this.policy.optionalIntegrations),
       evidence, excludedEvidence: selection.omissions.filter(id => !evidence.some(item => item.id === id)),
       events: events.map(event => {
+        if (event.type === 'CHECKPOINT_SAVED') {
+          const { session: _session, ...reference } = event.payload as Record<string, unknown>;
+          return { sequence: event.sequence, type: event.type, payload: reference, sourceEventHash: event.hash };
+        }
         if (event.type !== 'DECISION_ACCEPTED') return { ...event };
         // The canonical decision projection owns current meaning. History retains
         // locators without replaying superseded statements as current instructions.
@@ -116,8 +124,10 @@ export class Runtime {
     };
     return (choice: Choice) => {
       const overhead = this.adapters.find(a => a.id === choice.agent)?.promptOverhead?.(role) ?? 0;
-      const allocation = allocateContext(choice, role, this.policy.mode, this.policy.complexity, this.policy.context, remaining, overhead);
-      return (snapshot: TaskState, assignment?: Event) => contextPackage({ ...input, task: { ...snapshot, decisions: undefined }, allocation,
+      const allocation = allocateContext(choice, role, this.policy.mode, this.policy.complexity, this.policy.context, remaining, overhead, continuation?.occupied);
+      return (snapshot: TaskState, assignment?: Event) => contextPackage({ ...input, task: { ...snapshot, decisions: undefined,
+        ...(snapshot.checkpoint ? { checkpoint: { ...snapshot.checkpoint, session: undefined } } : {}) }, allocation,
+        recipient: this.recipient(state, choice), checkpoint: continuation?.checkpoint, session: continuation?.session,
         events: assignment ? [...input.events, assignment] : input.events });
     };
   }
@@ -138,6 +148,8 @@ export class Runtime {
         const context = selection.context;
         const prompt = JSON.stringify(context);
         state = this.append(state, 'CONTEXT_PACKAGED', { hash: context.hash, kind: context.kind, role,
+          ...(role === 'lead' ? { basis: { cursor: state.revision, recipient: this.recipient(state, choice), fingerprint: source,
+            contextVersion: context.schemaVersion, graphVersion: context.graphVersion } } : {}),
           evidence: context.evidence.map(e => e.id), toolSelection: context.toolSelection,
           allocation: context.allocation, estimatedInput: Buffer.byteLength(prompt, 'utf8') });
         return { state, choice, hash: context.hash, prompt };
@@ -283,6 +295,52 @@ export class Runtime {
     });
     const persisted = this.store.get(state.id);
     return checkpointOnly || persisted.status === 'BLOCKED' ? persisted : this.resume(state.id);
+  }
+  /** Rehydrate the checkpointed lead without executing a model or exporting the patch. */
+  async hydrateLead(id: string) {
+    return this.leased(this.store.get(id), async () => {
+      const state = this.store.get(id), choice = state.assignment, cp = state.checkpoint;
+      if (state.status !== 'CHECKPOINTED' || !cp || !choice || !state.worktree) throw new Error('A checkpointed lead is required');
+      const directory = state.worktree;
+      const source = await fingerprint(directory);
+      if (source !== cp.fingerprint || state.baseline !== await fingerprint(state.repository)) {
+        throw new Error('Repository changed since verification; reconcile before hydration');
+      }
+      const session = typeof cp.session === 'string' ? cp.session : undefined;
+      const adapter = this.adapters.find(a => a.id === choice.agent);
+      const recipient = this.recipient(state, choice);
+      const compatible = cp.policyVersion === digest(this.policy) && state.manifestDigest === this.policy.manifestDigest;
+      const connection = compatible && session && adapter?.openContextSession &&
+        (await this.environment()).digest === state.environmentDigest
+        ? await adapter.openContextSession({ taskId: id, session, choice, role: 'lead', cwd: directory }).catch(() => undefined)
+        : undefined;
+      const channel = connection && connection.id === session && Number.isSafeInteger(connection.occupied) && connection.occupied >= 0
+        ? connection : undefined;
+      const sessionDigest = channel ? digest(channel.id) : undefined;
+      const basis = channel && sessionDigest
+        ? this.store.leadHydrationBasis(id, channel.acknowledgedHash, cp.packageHash, recipient, sessionDigest)
+        : undefined;
+      const checkpoint: Checkpoint | undefined = channel && basis ? {
+        taskId: id, recipient, role: 'lead', session: channel.id, packageHash: channel.acknowledgedHash, cursor: basis.cursor,
+        policyVersion: this.policy.policyVersion, fingerprint: basis.fingerprint, graphVersion: basis.graphVersion,
+        contextVersion: basis.contextVersion,
+      } : undefined;
+      const material = state.tests.map(test => ({ ...this.store.readEvidence(test.evidence), id: test.evidence, mandatory: true }));
+      const prepare = this.prepareContext(state, 'lead', source, material, channel ? { checkpoint, occupied: channel.occupied,
+        session: { id: channel.id, valid: true, acknowledgedHash: channel.acknowledgedHash } } : undefined);
+      const context = prepare(choice)(state);
+      const prompt = JSON.stringify(context);
+      if (await fingerprint(directory) !== source) throw new Error('Source changed during hydration');
+      this.append(state, 'CONTEXT_PACKAGED', { hash: context.hash, kind: context.kind, role: 'lead',
+        ...(context.base ? { base: context.base } : {}),
+        basis: { cursor: state.revision, recipient, fingerprint: source, contextVersion: context.schemaVersion,
+          graphVersion: context.graphVersion, ...(sessionDigest ? { sessionDigest } : {}) },
+        evidence: context.evidence.map(e => e.id), toolSelection: context.toolSelection,
+        allocation: context.allocation, estimatedInput: Buffer.byteLength(prompt, 'utf8') });
+      if (!channel) return { delivery: 'HOST' as const, context };
+      await channel.deliver(prompt);
+      return { delivery: 'SESSION' as const, kind: context.kind, hash: context.hash };
+    });
   }
   async resume(id: string): Promise<TaskState> {
     let state = this.store.get(id);

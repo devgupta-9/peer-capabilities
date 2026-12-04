@@ -47,7 +47,7 @@ export async function main(argv: string[]): Promise<void> {
     console.log('Resources: resources doctor --repo REPOSITORY --config FILE [--state-dir DIRECTORY]\nRead-only scoped eligibility inspection. Runs CLI discovery only; no model calls, enrollment, login or evidence renewal.');
     console.log('Evidence: evidence query|read --repo REPOSITORY --id TASK [--input JSON_FILE]\nRetention: retention --repo REPOSITORY\nInspect existing task state. Retention produces a read-only plan.');
     console.log('Evidence storage: retention archive|restore --repo REPOSITORY --input SELECTION_JSON\nApply the returned plan with --input PLAN_JSON --apply. Originals remain recoverable.');
-    console.log('Peer Capabilities (development; not release-certified)\nCommands: setup doctor update sync repair rollback uninstall version discover verify run resume status mcp\nEnvironment: --manifest FILE --root DIRECTORY [--state-dir DIRECTORY] [--apply]\nTasks: --repo REPOSITORY --config FILE [--objective TEXT] [--id UUID] [--checkpoint-only]\nsetup/update/sync/repair preview changes unless --apply. CLI/MCP integration is disabled pending trusted host approval. Inspect the verified patch for deliberate manual integration. No npm postinstall mutations.');
+    console.log('Peer Capabilities (development; not release-certified)\nCommands: setup doctor update sync repair rollback uninstall version discover verify run hydrate resume status mcp\nEnvironment: --manifest FILE --root DIRECTORY [--state-dir DIRECTORY] [--apply]\nTasks: --repo REPOSITORY --config FILE [--objective TEXT] [--id UUID] [--checkpoint-only]\nsetup/update/sync/repair preview changes unless --apply. CLI/MCP integration is disabled pending trusted host approval. Inspect the verified patch for deliberate manual integration. No npm postinstall mutations.');
     return;
   }
   if (command === 'version') { print({ version: PACKAGE_VERSION, node: process.versions.node, maturity: 'development', releaseSupported: false }); return; }
@@ -191,6 +191,7 @@ export async function main(argv: string[]): Promise<void> {
       print(await runtime.start(root, v.objective, v['checkpoint-only'])); return;
     }
     if (!v.id) throw new Error('--id is required');
+    if (command === 'hydrate') { print(await runtime.hydrateLead(v.id)); return; }
     if (command === 'resume') { print(await runtime.resume(v.id)); return; }
     if (command === 'status') { print(runtime.report(v.id)); return; }
     throw new Error('Unknown command');

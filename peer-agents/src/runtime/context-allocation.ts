@@ -47,9 +47,9 @@ export class InsufficientContext extends Error {
   constructor() { super('INSUFFICIENT_CONTEXT: split the consultation, retrieve iteratively or increase the applicable budget; mandatory evidence retained'); }
 }
 
-// Version 1 dispatches into fresh sessions. Provider caching does not enlarge the window.
+// Only verified session occupancy affects a returning recipient's available window.
 export function allocateContext(choice: Choice, role: DispatchRole, mode: Mode, complexity: Complexity,
-  policy: ContextPolicy | undefined, remaining: number | undefined, adapterOverhead: number): AdaptiveAllocation {
+  policy: ContextPolicy | undefined, remaining: number | undefined, adapterOverhead: number, occupied = 0): AdaptiveAllocation {
   const window = positive.parse(choice.contextWindow);
   const profile = policy?.models?.find(p => p.provider === choice.provider && p.model === choice.model);
   const preference = policy?.presets?.[mode];
@@ -57,7 +57,7 @@ export function allocateContext(choice: Choice, role: DispatchRole, mode: Mode, 
   const complexityAdjustment = { low: -10, medium: 0, high: 10 }[complexity];
   const targetPercent = preference?.targetPercent ?? basePercent + complexityAdjustment - (role === 'reviewer' ? 5 : 0);
   const capacity = {
-    window, occupied: 0, host: profile?.hostReserve ?? Math.ceil(window * .05),
+    window, occupied: units.parse(occupied), host: profile?.hostReserve ?? Math.ceil(window * .05),
     output: profile?.outputReserve ?? Math.ceil(window * (role === 'lead' ? .12 : .08)),
     tools: profile?.toolReserve ?? Math.ceil(window * (role === 'lead' ? .15 : .08)),
     margin: profile?.safetyMargin ?? Math.ceil(window * .05), adapterOverhead: units.parse(adapterOverhead),

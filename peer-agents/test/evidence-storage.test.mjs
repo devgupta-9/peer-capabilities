@@ -212,7 +212,8 @@ test('CLI preview, archive, retrieval and restore work against the normal reposi
     await writeFile(config, JSON.stringify({ agents: [], policy: f.policy }));
     const options = { entry, args: ['mcp', '--repo', f.root, '--config', config, '--state-dir', path.join(dir, 'environment')] };
     const listing = await callBridge('tools/list', {}, options);
-    assert.equal(listing.tools.length, 8);
+    assert.equal(listing.tools.length, 9);
+    assert.ok(listing.tools.some(tool => tool.name === 'v1_task_hydrate'));
     assert.ok(!listing.tools.some(tool => /archive|restore/.test(tool.name)));
     const response = await callBridge('v1_task_evidence_read', { id: state.id, evidenceId: id }, options);
     assert.equal(JSON.parse(response.content[0].text).text, 'CLI preserved evidence\n'.repeat(300));

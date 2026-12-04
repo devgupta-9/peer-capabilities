@@ -27,7 +27,8 @@ test('fresh task MCP shares durable state and exposes no approval or integration
       args: ['mcp', '--repo', root, '--config', config, '--state-dir', path.join(dir, 'state')],
     };
     const listing = await callBridge('tools/list', {}, options);
-    assert.equal(listing.tools.length, 8);
+    assert.equal(listing.tools.length, 9);
+    assert.ok(listing.tools.some(t => t.name === 'v1_task_hydrate'));
     assert.ok(listing.tools.some(t => t.name === 'select_task_tools'));
     assert.ok(!listing.tools.some(t => /approve|integrate|login/.test(t.name)));
     const created = await callBridge('v1_task_create', { objective: 'Inspect fixture' }, options);

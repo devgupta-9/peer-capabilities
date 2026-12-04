@@ -35,6 +35,11 @@ export interface AgentAdapter {
   promptOverhead?(role: Role): number;
   discover(): Promise<{ observation: Observation; choices: Choice[]; resourceContext?: ResourceContext }>;
   execute(input: Invocation): Promise<AgentResult>;
+  /** Open only the exact retained recipient. Delivery must atomically check that the
+   * session, acknowledgement and observed occupancy are still current, or reject without sending. */
+  openContextSession?(target: { taskId: string; session: string; choice: Choice; role: 'lead'; cwd: string }):
+    Promise<{ id: string; acknowledgedHash: string; occupied: number;
+      deliver(prompt: string): Promise<void> } | undefined>;
   loginInstructions(): string;
 }
 export type Review = {

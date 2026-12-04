@@ -39,6 +39,8 @@ export function createTaskServer(runtime: Runtime, store: TaskStore, repository:
     ({ id, ...request }) => guard(() => store.readTaskEvidence(id, request)));
   server.registerTool('v1_task_dispatch', { description: 'Dispatch a created task under the server-configured exact policy; never integrates the patch.', inputSchema: idSchema },
     ({ id }) => guard(() => runtime.dispatch(id)));
+  server.registerTool('v1_task_hydrate', { description: 'Refresh the checkpointed lead context within its input budget. Returns a full package when a verified session channel is unavailable.', inputSchema: idSchema },
+    ({ id }) => guard(() => runtime.hydrateLead(id)));
   server.registerTool('v1_task_resume', { description: 'Resume a safe durable checkpoint; never approves or integrates.', inputSchema: idSchema },
     ({ id }) => guard(() => runtime.resume(id)));
   return server;

@@ -294,3 +294,38 @@ The current-content secret scan checked 179 files with zero findings. The
 production dependency audit reported zero vulnerabilities, and the package dry-run
 included 95 files with the new storage module. Whitespace checks passed. This
 increment is local and uncommitted, with remote CI and deployment pending.
+
+
+## Checkpointed lead hydration
+
+On the development branch, run `peer-capabilities hydrate --repo <repository> --config <policy-file> --id <task-id>` while the task is checkpointed. MCP clients can call `v1_task_hydrate` with the task ID. The operation refreshes context before patch export. It accounts for the serialized package against the task input budget and leaves implementation, tests, review, and integration in their existing states.
+
+A full package contains the current canonical task, constraints, decisions, selected evidence, observed test evidence, and projected event history. The current Codex and Antigravity adapters return this package to the calling host. A conversation ID alone cannot establish which package the provider retained.
+
+An adapter with a verified context channel may deliver directly to its retained lead session. It must establish the exact recipient, report the acknowledged package hash and occupied context, and atomically reject delivery if the binding changes. Only that channel receives a delta. The host receives a delivery receipt. The delta names its base package and cursor, includes all later events, and repeats current state and mandatory evidence.
+
+The runtime uses the event cursor and source fingerprint of the package actually sent. The later Git export checkpoint covers additional work the lead may never have seen. A historical package without binding metadata, a different source at original dispatch, or an unknown acknowledgement requires a full package. Changes to the verified worktree or original repository baseline require reconciliation. A delivery failure retains the input reservation and cannot advance the adapter's acknowledgement. Insufficient capacity is reported before delivery.
+
+
+### Live provider session qualification on Windows x64
+
+On 2026-12-04 the operator probe started a fresh conversation in a temporary, empty Git repository, supplied a random marker, and resumed the returned session ID in a second process. The second prompt asked for the previous marker without supplying it. A pass required the same session ID, an exact response, complete provider output, and no reported tool activity. Each successful combination used two model turns.
+
+| Native CLI tested | Requested model and effort | Named-session recall | Conditional delta delivery |
+|---|---|---|---|
+| Codex 0.154.0, registered bridge executable | gpt-6-astra, low | Verified | Unverified |
+| Codex 0.154.0, registered bridge executable | gpt-6.2-sol, low | Model unavailable on first turn | Unverified |
+| Codex 0.173.0-alpha.4.1, desktop executable | gpt-6.2-sol, low | Verified | Unverified |
+| Antigravity 1.5.24, registered executable | gemini-4-hydrogen-high, high | Verified with sandbox enabled | Unverified |
+
+These are local observations for the named executables and requested models. This test uses the desktop Codex executable headlessly. It does not attach to an existing desktop chat. Codex's shared model cache included a model absent from the registered executable's own `debug models` catalog. Resolve the binary first when reproducing a result.
+
+**Run the probe** from the source checkout inside `peer-agents`, after `npm run build`:
+
+```text
+node scripts/qualify-session.mjs <codex|antigravity> <model> <effort> <absolute-native-executable>
+```
+
+The probe uses provider-owned login, read-only Codex or sandboxed Antigravity plan mode, and at most two inference turns. It prints an outcome with version, platform and requested model. The temporary Git fixture is removed. Provider-managed synthetic conversation history follows the provider's retention rules. The normal Codex adapter continues to request ephemeral execution.
+
+**Production decision.** Both adapters continue to return full context. Neither inspected CLI documents an atomic check of retained package hash, session head and occupied context when accepting the next turn. Codex app-server exposes token-usage notifications and `turn/steer.expectedTurnId` for steering an active turn. Its turn-start schema provides no equivalent documented retained-package precondition. Resume-by-ID and successful recall alone cannot guard against an intervening turn or compaction. Enabling deltas requires a provider-specific conditional-delivery contract and a test that changes the session between observation and send and verifies rejection before delivery.

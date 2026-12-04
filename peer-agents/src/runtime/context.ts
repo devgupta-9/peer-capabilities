@@ -5,14 +5,14 @@ import { projectDecisions, type Decision } from './decisions.js';
 import { allocationLimits, estimateMethod, InsufficientContext, type Allocation } from './context-allocation.js';
 
 export type { Allocation } from './context-allocation.js';
-export type Checkpoint = { session?: string; packageHash: string; cursor: number; policyVersion: string; fingerprint: string; graphVersion: string | null; contextVersion: number };
+export type Checkpoint = { taskId: string; recipient: string; role: string; session: string; packageHash: string; cursor: number; policyVersion: string; fingerprint: string; graphVersion: string | null; contextVersion: number };
 export type ContextEvidence = { id: string; text: string; mandatory: boolean;
   source?: string; version?: string; classification?: 'PUBLIC' | 'PROJECT'; contentHash?: string };
 export function contextPackage<A extends Allocation & { target?: number; adapterOverhead?: number }>(input: {
   task: { id: string; revision: number; [key: string]: unknown }; role: string; question: string; constraints: string[];
   evidence: ContextEvidence[]; events: { sequence: number; [key: string]: unknown }[];
   policyVersion: string; fingerprint: string; graphVersion: string | null; allocation: A;
-  checkpoint?: Checkpoint; session?: { id: string; valid: boolean; acknowledgedHash: string };
+  checkpoint?: Checkpoint; recipient?: string; session?: { id: string; valid: boolean; acknowledgedHash: string };
   toolSelection?: TaskToolPlan;
   decisions?: Decision[];
   excludedEvidence?: string[];
@@ -39,12 +39,16 @@ export function contextPackage<A extends Allocation & { target?: number; adapter
   if (evidenceIds.size !== input.evidence.length || input.excludedEvidence?.some(id => evidenceIds.has(id))) {
     throw new Error('DUPLICATE_CONTEXT_EVIDENCE');
   }
-  const delta = Boolean(cp && input.session?.valid && cp.session === input.session.id &&
+  const delta = Boolean(cp && input.session?.valid && cp.session && cp.session === input.session.id &&
+    cp.taskId === input.task.id && cp.role === input.role && cp.recipient && cp.recipient === input.recipient &&
+    /^[0-9a-f]{64}$/.test(cp.packageHash) && Number.isSafeInteger(cp.cursor) && cp.cursor >= 1 &&
     cp.packageHash === input.session.acknowledgedHash && cp.policyVersion === input.policyVersion &&
     cp.fingerprint === input.fingerprint && cp.graphVersion === input.graphVersion &&
-    cp.contextVersion === 1 && cp.cursor <= input.task.revision);
+    cp.contextVersion === 1 && cp.cursor <= input.task.revision &&
+    input.events.length === input.task.revision && input.events.every((event, index) => event.sequence === index + 1));
   const base = {
     schemaVersion: 1, kind: delta ? 'DELTA' : 'FULL', task: input.task, role: input.role, question: input.question,
+    ...(delta ? { base: { packageHash: cp!.packageHash, cursor: cp!.cursor } } : {}),
     constraints: input.constraints, policyVersion: input.policyVersion, fingerprint: input.fingerprint,
     graphVersion: input.graphVersion, events: input.events.filter(e => !delta || e.sequence > cp!.cursor),
     ...(input.toolSelection ? { toolSelection: input.toolSelection } : {}),
