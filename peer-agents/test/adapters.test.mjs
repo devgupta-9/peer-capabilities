@@ -102,3 +102,40 @@ test('version-scoped authentication evidence survives fresh adapters without ext
   const expired = { ...verified, expiresAt: '2020-01-01T00:00:00.000Z' };
   assert.equal((await new ProviderAdapter(config, expired, capture).discover()).observation.authentication, 'UNKNOWN');
 });
+
+
+test('Codex profiles use the bundled catalog of the executable selected for that adapter', async () => {
+  const { ProviderAdapter } = await load();
+  const catalogs = { 'registered-codex': ['shared'], 'desktop-codex': ['shared', 'desktop-model'] };
+  const profiles = ['shared', 'desktop-model'].map(model => ({ model, effort: 'high', competence: 9, cost: 1, contextWindow: 50000 }));
+  for (const [executable, expected] of Object.entries(catalogs)) {
+    let queried = false;
+    const capture = async (bin, args, options) => {
+      assert.equal(bin, executable);
+      let stdout;
+      if (args[0] === '--version') stdout = 'codex 1.0';
+      else if (args[0] === 'login') stdout = 'Logged in';
+      else {
+        assert.deepEqual(args, ['debug', 'models', '--bundled']);
+        stdout = JSON.stringify({ models: expected.map(slug => ({ slug, supported_reasoning_levels: [{ effort: 'high' }] })),
+          instructions: 'x'.repeat(350_000) });
+        assert.ok(options.maxOutputBytes >= Buffer.byteLength(stdout));
+        queried = true;
+      }
+      return { code: 0, stdout, stderr: '', timedOut: false, cancelled: false, stdoutTruncated: false, stderrTruncated: false };
+    };
+    const result = await new ProviderAdapter({ id: 'codex', executable, experimental: true, profiles }, undefined, capture).discover();
+    assert.ok(queried);
+    assert.deepEqual(result.choices.map(choice => choice.model), expected);
+  }
+});
+
+test('Codex discovery fails closed on unsupported commands and incomplete catalog output', async () => {
+  const { discoverCodexCatalog } = await import('../dist/codex-catalog.js');
+  const valid = { code: 0, stderr: '', stdout: JSON.stringify({ models: [{ slug: 'partial', supported_reasoning_levels: [{ effort: 'high' }] }] }) };
+  for (const change of [{ code: 1 }, { cancelled: true }, { timedOut: true }, { stdoutTruncated: true }, { stderrTruncated: true }, { stdout: '{}' }]) {
+    const catalog = await discoverCodexCatalog('fixture', async () => ({ ...valid, ...change }));
+    assert.deepEqual(catalog.models, []);
+    assert.equal(catalog.fetchedAt, null);
+  }
+});

@@ -1,13 +1,14 @@
+import { discoverCodexCatalog } from './codex-catalog.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
-import { effortSchema, parseCodexCatalog, validateChoice, validatePinnedAntigravityChoice, type ModelChoice } from './model-policy.js';
+import { effortSchema, validateChoice, validatePinnedAntigravityChoice, type ModelChoice } from './model-policy.js';
 import { WorkspaceAuthorizer, type WorkspaceDecision } from './path-policy.js';
 import { hostWorkspaceRoots } from './host-workspace.js';
 import { PACKAGE_VERSION } from './version.js';
@@ -35,18 +36,6 @@ const parsedDelegationDepth = Number(process.env.PEER_AGENTS_DEPTH ?? '0');
 const DELEGATION_DEPTH = Number.isSafeInteger(parsedDelegationDepth) && parsedDelegationDepth >= 0
   ? parsedDelegationDepth
   : 1;
-
-async function codexCatalog() {
-  const catalogPath = path.join(process.env.CODEX_HOME ?? path.join(homedir(), '.codex'), 'models_cache.json');
-  try {
-    const raw = JSON.parse(await readFile(catalogPath, 'utf8'));
-    return { models: parseCodexCatalog(raw), source: catalogPath, fetchedAt: raw.fetched_at ?? null,
-      availability: 'Local CLI catalog; a successful execution is required to confirm account access.' };
-  } catch {
-    return { models: [], source: catalogPath, fetchedAt: null,
-      availability: 'Catalog unavailable or invalid. Refresh model discovery in Codex before delegation.' };
-  }
-}
 
 function toolText(payload: unknown, isError = false) {
   return {
@@ -274,7 +263,7 @@ function createServer(): McpServer {
         commandVersion(CODEX_BIN),
         agyVersionDiscovery(),
         agyModels(),
-        codexCatalog(),
+        discoverCodexCatalog(CODEX_BIN),
       ]);
       const agyAvailable = agyCli.status === 'AVAILABLE' || models.status === 'AVAILABLE';
       let workspace: WorkspaceDecision | undefined;
@@ -383,7 +372,7 @@ function createServer(): McpServer {
         // AGY itself rejects unknown models; Codex retains its local catalog policy.
         const choice = target === 'antigravity'
           ? validatePinnedAntigravityChoice(model, effort)
-          : validateChoice(target, model, effort, (await codexCatalog()).models, []);
+          : validateChoice(target, model, effort, (await discoverCodexCatalog(CODEX_BIN)).models, []);
         if (mode === 'IMPLEMENT') {
           isolated = await prepareImplementationWorktree(requestedCwd);
           executionCwd = isolated.worktree;
@@ -467,7 +456,7 @@ function createServer(): McpServer {
 function resolveCodexBin(): string {
   const explicit = process.env.PEER_CODEX_BIN?.trim();
 
-  if (explicit && existsSync(explicit)) {
+  if (explicit) {
     return explicit;
   }
 

@@ -1,9 +1,9 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { discoverCodexCatalog } from '../codex-catalog.js';
 import path from 'node:path';
 import * as z from 'zod/v4';
-import { parseCodexCatalog, validateChoice, type Effort } from '../model-policy.js';
+import { validateChoice, type CatalogModel, type Effort } from '../model-policy.js';
 import { runCapture } from '../process.js';
 import { antigravityCommand, discoverAntigravityModels, parseAntigravityResult } from '../antigravity.js';
 import { childEnvironment, redact, assertNonSecret } from '../security.js';
@@ -142,12 +142,10 @@ export class ProviderAdapter implements AgentAdapter {
       if (version.code !== 0) return { observation: { ...observation, verification: 'UNAVAILABLE' }, choices: [] };
       observation.presence = 'INSTALLED'; observation.version = redact(version.stdout || version.stderr).trim().slice(0, 128);
     } catch { return { observation: { ...observation, verification: 'UNAVAILABLE' }, choices: [] }; }
-    let codexModels: ReturnType<typeof parseCodexCatalog> = [];
+    let codexModels: CatalogModel[] = [];
     let agyModels: string[] = [];
     if (this.id === 'codex') {
-      try {
-        codexModels = parseCodexCatalog(JSON.parse(await readFile(path.join(process.env.CODEX_HOME ?? path.join(homedir(), '.codex'), 'models_cache.json'), 'utf8')));
-      } catch { /* absent catalog never implies model access */ }
+      codexModels = (await discoverCodexCatalog(command, this.capture)).models;
       const auth = await this.capture(command, ['login', 'status'], { timeoutSeconds: 10, env: childEnvironment(process.env, 'codex') });
       const status = auth.stdout + auth.stderr;
       observation.authentication = auth.code === 0 && /logged in/i.test(status) ? 'AUTHENTICATED'

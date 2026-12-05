@@ -12,7 +12,7 @@ published or certified, and requires Node 24+. See ../docs/runtime-guide.md and
 
 - `select_task_tools` returns deterministic optional-tool recommendations and prerequisites, without execution or permission grants. The same selector runs in delegated prompts and governed runtime contexts. See [task tool selection](../docs/architecture/task-tool-selection.md).
 
-- peer_capabilities discovers CLI versions, Antigravity models, and the local Codex model catalog with supported efforts and restrictions. It does not spend a model turn. A cached Codex catalog does not prove current account access.
+- peer_capabilities discovers CLI versions, Antigravity models, and the local Codex model catalog with supported efforts and restrictions. It does not spend a model turn. Provider access is checked separately from the executable catalog.
 - delegate_peer requires caller, task, exact model, effort, and selectionReason. cwd, mode, deliverable, and timeoutSeconds refine the work package.
 - The lead chooses the model and reasoning effort per operation. No capability tiers, implicit default model, tier environment variables, promotions, or automatic fallback exist.
 - Lightweight Codex variants (identified from catalog descriptions and known small/fast model names) and internal approval models are rejected. Mechanical task routing remains the lead's responsibility: use direct tools or Antigravity fast models.
@@ -68,7 +68,7 @@ npm test
 
 Binary overrides: PEER_CODEX_BIN and PEER_AGY_BIN. The installer supplies absolute executable paths for both. PEER_CODEX_BIN must name a native executable, not a PowerShell or cmd shim.
 Optional policy overrides: PEER_AGENTS_ALLOWED_ROOTS (additional explicit scope), PEER_AGENTS_WORKSPACE_MODE (AUTO_ACTIVE or STRICT_ROOTS), PEER_AGENTS_DENIED_ROOTS, and PEER_AGENTS_POLICY_FILE. Root lists use the OS path delimiter. Without a mode, a nonempty legacy allowed-root list remains strict. The default model exclusion policy is peer-agents/policy.json.
-Codex discovery reads models_cache.json from CODEX_HOME when configured, otherwise ~/.codex. Missing or invalid catalogs fail closed; refresh model discovery through Codex before delegating.
+Codex discovery queries the selected executable with `debug models --bundled`. Each installation supplies its own model and effort list. Missing, truncated or invalid output yields no eligible models. The list describes CLI support. Provider verification establishes account access.
 Antigravity discovery runs agy models for fresh selections. Explicit delegation
 does not run that catalog command again: a slow or unavailable catalog must not
 prevent invoking a model the lead has already selected. The bridge still validates
