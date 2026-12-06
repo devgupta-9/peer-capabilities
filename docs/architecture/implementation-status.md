@@ -1,5 +1,10 @@
 # Implementation ledger
 
+### 2026-12-05 — Paired full/delta reviewer experiment
+
+Both arms answered 10/10 fields correctly on two fixed tasks. Deltas reduced serialized follow-up context by 13.1%. Provider-reported input fell by 0.25%, with essentially equal total follow-up tokens. Production adapters still use full hydration.
+[Method, measurements, limitations and reproduction](hydration-comparison-2026-12-05.md)
+
 ### 2026-12-04 — Live provider session qualification
 
 Named-session recall passed on Windows x64 with the registered Codex and Antigravity executables and the desktop Codex executable. The two Codex versions accepted different model selections. The adapters retain full hydration pending a verified conditional-delivery mechanism.

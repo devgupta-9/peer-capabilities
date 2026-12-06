@@ -1,0 +1,166 @@
+{
+  "corpusVersion": 1,
+  "live": true,
+  "model": "gemini-4-hydrogen-high",
+  "effort": "high",
+  "platform": "win32",
+  "architecture": "x64",
+  "maxTurns": 8,
+  "turnsAttempted": 8,
+  "cases": [
+    {
+      "fixture": "retry-review",
+      "seedBytes": 2024,
+      "fullBytes": 3286,
+      "deltaBytes": 2877,
+      "retainedEvents": 5,
+      "newEvents": 2,
+      "arms": [
+        {
+          "kind": "FULL",
+          "seed": {
+            "promptBytes": 2142,
+            "latencyMs": 25046,
+            "usage": {
+              "input_tokens": 27044,
+              "cache_read_tokens": 0,
+              "output_tokens": 398,
+              "thinking_tokens": 339,
+              "total_tokens": 27442
+            }
+          },
+          "followup": {
+            "promptBytes": 3542,
+            "latencyMs": 28301,
+            "usage": {
+              "input_tokens": 29926,
+              "cache_read_tokens": 27045,
+              "output_tokens": 1261,
+              "thinking_tokens": 1173,
+              "total_tokens": 31187
+            }
+          },
+          "score": {
+            "correct": 5,
+            "missed": [],
+            "incorrect": [],
+            "stale": [],
+            "unsupported": []
+          },
+          "status": "SCORED"
+        },
+        {
+          "kind": "DELTA",
+          "seed": {
+            "promptBytes": 2142,
+            "latencyMs": 24826,
+            "usage": {
+              "input_tokens": 27049,
+              "cache_read_tokens": 0,
+              "output_tokens": 426,
+              "thinking_tokens": 367,
+              "total_tokens": 27475
+            }
+          },
+          "followup": {
+            "promptBytes": 3133,
+            "latencyMs": 25636,
+            "usage": {
+              "input_tokens": 29875,
+              "cache_read_tokens": 27050,
+              "output_tokens": 1578,
+              "thinking_tokens": 1490,
+              "total_tokens": 31453
+            }
+          },
+          "score": {
+            "correct": 5,
+            "missed": [],
+            "incorrect": [],
+            "stale": [],
+            "unsupported": []
+          },
+          "status": "SCORED"
+        }
+      ]
+    },
+    {
+      "fixture": "patch-review",
+      "seedBytes": 2091,
+      "fullBytes": 3349,
+      "deltaBytes": 2886,
+      "retainedEvents": 5,
+      "newEvents": 2,
+      "arms": [
+        {
+          "kind": "DELTA",
+          "seed": {
+            "promptBytes": 2209,
+            "latencyMs": 26944,
+            "usage": {
+              "input_tokens": 27049,
+              "cache_read_tokens": 0,
+              "output_tokens": 405,
+              "thinking_tokens": 347,
+              "total_tokens": 27454
+            }
+          },
+          "followup": {
+            "promptBytes": 3142,
+            "latencyMs": 28691,
+            "usage": {
+              "input_tokens": 29848,
+              "cache_read_tokens": 27050,
+              "output_tokens": 1444,
+              "thinking_tokens": 1351,
+              "total_tokens": 31292
+            }
+          },
+          "score": {
+            "correct": 5,
+            "missed": [],
+            "incorrect": [],
+            "stale": [],
+            "unsupported": []
+          },
+          "status": "SCORED"
+        },
+        {
+          "kind": "FULL",
+          "seed": {
+            "promptBytes": 2209,
+            "latencyMs": 23436,
+            "usage": {
+              "input_tokens": 27045,
+              "cache_read_tokens": 0,
+              "output_tokens": 416,
+              "thinking_tokens": 358,
+              "total_tokens": 27461
+            }
+          },
+          "followup": {
+            "promptBytes": 3605,
+            "latencyMs": 32281,
+            "usage": {
+              "input_tokens": 29946,
+              "cache_read_tokens": 27046,
+              "output_tokens": 1607,
+              "thinking_tokens": 1514,
+              "total_tokens": 31553
+            }
+          },
+          "score": {
+            "correct": 5,
+            "missed": [],
+            "incorrect": [],
+            "stale": [],
+            "unsupported": []
+          },
+          "status": "SCORED"
+        }
+      ]
+    }
+  ],
+  "providerVersion": "1.5.24",
+  "runtimeCommit": "8ea2f5574859c44cf359b9768ae080619c58a16c"
+}
