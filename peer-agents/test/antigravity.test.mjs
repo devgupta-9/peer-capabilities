@@ -6,6 +6,19 @@ const complete = (stdout, overrides = {}) => ({ code: 0, stdout, stderr: '', tim
   cancelled: false, stdoutTruncated: false, stderrTruncated: false, durationMs: 12, ...overrides });
 const final = (result) => JSON.stringify({ event: 'result', result });
 
+test('source review explicitly disables credits and denies commands and MCP tools for this session', () => {
+  const input = { prompt: 'review', cwd: 'project', mode: 'REVIEW', timeoutSeconds: 60,
+    choice: { model: 'gemini-4-hydrogen-medium', effort: 'medium', fallback: false } };
+  const args = antigravityCommand(input, 'source-review').args;
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(settings.useG1Credits, false);
+  assert.ok(settings.permissions.deny.includes('command(*)'));
+  assert.ok(settings.permissions.deny.includes('mcp(*)'));
+  assert.throws(() => antigravityCommand({ ...input, mode: 'IMPLEMENT' }, 'source-review'));
+  assert.throws(() => antigravityCommand(input, 'unknown'));
+  assert.ok(!antigravityCommand(input, '').args.includes('--settings'));
+});
+
 test('permission-controlled mode is explicit, validated and never an automatic sandbox fallback', () => {
   assert.equal(antigravitySandboxMode(''), 'required');
   assert.equal(antigravitySandboxMode('permissions-only'), 'permissions-only');

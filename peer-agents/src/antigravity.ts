@@ -26,13 +26,20 @@ export function antigravitySandboxMode(value = process.env.PEER_AGY_SANDBOX_MODE
 }
 
 /** AGY 1.2.x supports NDJSON stdin; never place a task in Windows argv. */
-export function antigravityCommand(input: AntigravityInput) {
+export function antigravityCommand(input: AntigravityInput, reviewProfile = process.env.PEER_AGY_REVIEW_PROFILE) {
+  if (reviewProfile && (reviewProfile !== 'source-review' || input.mode === 'IMPLEMENT')) {
+    throw new Error('Invalid Antigravity source review profile');
+  }
+  const settings = reviewProfile ? ['--settings', JSON.stringify({
+    useG1Credits: false,
+    permissions: { deny: ['command(*)', 'mcp(*)'] },
+  })] : [];
   return {
     args: ['--input-format', 'stream-json', '--output-format', 'stream-json',
       '--model', input.choice.model, '--effort', input.choice.effort,
       '--print-timeout', `${input.timeoutSeconds}s`, '--mode',
       input.mode === 'IMPLEMENT' ? 'accept-edits' : 'plan',
-      input.sandboxMode === 'permissions-only' ? '--sandbox=false' : '--sandbox', '--add-dir', input.cwd],
+      input.sandboxMode === 'permissions-only' ? '--sandbox=false' : '--sandbox', '--add-dir', input.cwd, ...settings],
     input: JSON.stringify({ event: 'user', message: { content: input.prompt } }) + '\n',
   };
 }

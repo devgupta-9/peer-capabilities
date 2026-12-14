@@ -417,6 +417,7 @@ function createServer(): McpServer {
                 antigravityUsage: 'usage' in result ? result.usage : undefined,
                 antigravityModelValidation: 'PROVIDER_CLI',
                 antigravitySandboxMode: antigravitySandboxMode(),
+                antigravityReviewProfile: process.env.PEER_AGY_REVIEW_PROFILE ?? null,
                 antigravityToolFailures: 'toolFailures' in result ? result.toolFailures : [],
                 antigravityToolEvidence: 'toolEvidence' in result ? result.toolEvidence : [],
               antigravityConversationId:
